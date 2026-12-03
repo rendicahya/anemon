@@ -3,12 +3,34 @@
 //! The window is embedded as a child of the taskbar (`Shell_TrayWnd`), so it
 //! moves, hides and auto-hides together with it. If embedding fails it falls
 //! back to a topmost popup laid over the taskbar.
+//!
+//! Text is drawn with Direct2D/DirectWrite into a premultiplied BGRA bitmap,
+//! which gives properly antialiased text with real per-pixel alpha.
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_FONT};
 use crate::format::widest_samples;
 use crate::sys::wide;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE, DWRITE_FONT_WEIGHT,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -18,13 +40,159 @@ pub const CLASS_NAME: &str = "AnemonWidget";
 const ARROW_UP: &str = "\u{2191}";
 const ARROW_DOWN: &str = "\u{2193}";
 
-struct Font {
-    handle: HFONT,
-    key: (String, u32, bool, u32),
-    line_height: i32,
-    arrow_width: i32,
-    value_width: i32,
-    pad: i32,
+type FontKey = (String, u32, i32, bool, u32);
+
+struct Fonts {
+    key: FontKey,
+    arrows: IDWriteTextFormat,
+    values: IDWriteTextFormat,
+    line_height: f32,
+    arrow_width: f32,
+    value_width: f32,
+    pad: f32,
+}
+
+struct Renderer {
+    _factory: ID2D1Factory,
+    target: ID2D1DCRenderTarget,
+    dwrite: IDWriteFactory,
+}
+
+impl Renderer {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                // 96 DPI: one DIP is one pixel, we scale fonts ourselves.
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let target = factory.CreateDCRenderTarget(&properties)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Self {
+                _factory: factory,
+                target,
+                dwrite,
+            })
+        }
+    }
+
+    /// Maps a GDI-style font choice (as returned by the font dialog) to a
+    /// DirectWrite family, weight, style and stretch.
+    fn resolve_font(
+        &self,
+        face: &str,
+        weight: i32,
+        italic: bool,
+    ) -> windows::core::Result<(
+        Vec<u16>,
+        DWRITE_FONT_WEIGHT,
+        DWRITE_FONT_STYLE,
+        DWRITE_FONT_STRETCH,
+        DWRITE_FONT_METRICS,
+    )> {
+        unsafe {
+            let mut logfont = LOGFONTW {
+                lfWeight: weight,
+                lfItalic: italic as u8,
+                ..Default::default()
+            };
+            for (dst, src) in logfont.lfFaceName[..31].iter_mut().zip(face.encode_utf16()) {
+                *dst = src;
+            }
+            let font = self
+                .dwrite
+                .GetGdiInterop()?
+                .CreateFontFromLOGFONT(&logfont)?;
+            let names = font.GetFontFamily()?.GetFamilyNames()?;
+            let mut family = vec![0u16; names.GetStringLength(0)? as usize + 1];
+            names.GetString(0, &mut family)?;
+            let mut metrics = DWRITE_FONT_METRICS::default();
+            font.GetMetrics(&mut metrics);
+            Ok((
+                family,
+                font.GetWeight(),
+                font.GetStyle(),
+                font.GetStretch(),
+                metrics,
+            ))
+        }
+    }
+
+    fn create_fonts(&self, config: &Config, dpi: u32) -> windows::core::Result<Fonts> {
+        let (family, weight, style, stretch, metrics) = self
+            .resolve_font(&config.font_family, config.font_weight, config.italic)
+            .or_else(|_| self.resolve_font(DEFAULT_FONT, config.font_weight, config.italic))?;
+        let size = config.font_size * dpi as f32 / 72.0;
+        let format = |alignment: DWRITE_TEXT_ALIGNMENT| unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                weight,
+                style,
+                stretch,
+                size,
+                w!(""),
+            )?;
+            format.SetTextAlignment(alignment)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            windows::core::Result::Ok(format)
+        };
+        let arrows = format(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let values = format(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+
+        let measure = |text: &str| -> f32 {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                match self
+                    .dwrite
+                    .CreateTextLayout(&text, &arrows, 10_000.0, 1_000.0)
+                {
+                    Ok(layout) if layout.GetMetrics(&mut m).is_ok() => {
+                        m.widthIncludingTrailingWhitespace
+                    }
+                    _ => 0.0,
+                }
+            }
+        };
+        let arrow_width = measure(&format!("{ARROW_UP} ")).max(measure(&format!("{ARROW_DOWN} ")));
+        let value_width = widest_samples()
+            .iter()
+            .map(|s| measure(s))
+            .fold(0.0, f32::max);
+        let em = metrics.designUnitsPerEm.max(1) as f32;
+        let line_height = (metrics.ascent + metrics.descent) as f32 / em * size;
+
+        Ok(Fonts {
+            key: font_key(config, dpi),
+            arrows,
+            values,
+            line_height: line_height.ceil(),
+            arrow_width,
+            value_width,
+            pad: (4 * dpi / 96) as f32,
+        })
+    }
+}
+
+fn font_key(config: &Config, dpi: u32) -> FontKey {
+    (
+        config.font_family.clone(),
+        config.font_size.to_bits(),
+        config.font_weight,
+        config.italic,
+        dpi,
+    )
 }
 
 pub struct Widget {
@@ -32,9 +200,9 @@ pub struct Widget {
     embedded: bool,
     dc: HDC,
     bitmap: HBITMAP,
-    bits: *mut u32,
     bitmap_size: (i32, i32),
-    font: Option<Font>,
+    renderer: Renderer,
+    fonts: Option<Fonts>,
     placement: Option<(i32, i32, i32, i32)>,
     drawn: Option<(String, String, (u8, u8, u8))>,
     shown: bool,
@@ -55,10 +223,6 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     (!hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
 }
 
-fn scale(value: i32, dpi: u32) -> i32 {
-    (value as i64 * dpi as i64 / 96) as i32
-}
-
 impl Widget {
     /// Creates the widget window. Returns `None` if there is no taskbar yet.
     pub fn new(instance: *mut c_void) -> Option<Self> {
@@ -66,6 +230,13 @@ impl Widget {
         if taskbar.is_null() {
             return None;
         }
+        let renderer = match Renderer::new() {
+            Ok(renderer) => renderer,
+            Err(e) => {
+                crate::debug!("Direct2D init failed: {e}");
+                return None;
+            }
+        };
         let class = wide(CLASS_NAME);
         let title = wide("Anemon");
         unsafe {
@@ -95,12 +266,7 @@ impl Widget {
                     GWL_EXSTYLE,
                     (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize,
                 );
-                let previous = SetParent(hwnd, taskbar);
-                crate::debug!(
-                    "SetParent -> {previous:?}, error {}, parent {:?}, taskbar {taskbar:?}",
-                    GetLastError(),
-                    GetParent(hwnd)
-                );
+                SetParent(hwnd, taskbar);
                 GetParent(hwnd) == taskbar
             };
             if !embedded {
@@ -112,15 +278,16 @@ impl Widget {
                     (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) as isize,
                 );
             }
+            crate::debug!("widget created, embedded={embedded}");
 
             Some(Self {
                 hwnd,
                 embedded,
                 dc: CreateCompatibleDC(null_mut()),
                 bitmap: null_mut(),
-                bits: null_mut(),
                 bitmap_size: (0, 0),
-                font: None,
+                renderer,
+                fonts: None,
                 placement: None,
                 drawn: None,
                 shown: false,
@@ -148,16 +315,10 @@ impl Widget {
                 0 => 96,
                 dpi => dpi,
             };
-            self.ensure_font(config, dpi);
+            self.ensure_fonts(config, dpi);
             let Some((x, y, w, h)) = self.place(taskbar, config, dpi) else {
                 return true;
             };
-            if self.placement != Some((x, y, w, h)) {
-                crate::debug!(
-                    "place embedded={} dpi={dpi} at ({x},{y}) {w}x{h}",
-                    self.embedded
-                );
-            }
 
             if self.bitmap_size != (w, h) {
                 self.resize_bitmap(w, h);
@@ -169,6 +330,10 @@ impl Widget {
                 HWND_TOPMOST
             };
             if self.placement != Some((x, y, w, h)) {
+                crate::debug!(
+                    "place embedded={} dpi={dpi} at ({x},{y}) {w}x{h}",
+                    self.embedded
+                );
                 SetWindowPos(self.hwnd, insert_after, x, y, w, h, SWP_NOACTIVATE);
                 self.placement = Some((x, y, w, h));
             } else {
@@ -185,9 +350,11 @@ impl Widget {
             }
 
             let wanted = (up.to_string(), down.to_string(), color);
-            if self.drawn.as_ref() != Some(&wanted) && !self.bits.is_null() {
-                self.draw(up, down, color);
-                self.drawn = Some(wanted);
+            if self.drawn.as_ref() != Some(&wanted) && !self.bitmap.is_null() {
+                match self.draw(up, down, color) {
+                    Ok(()) => self.drawn = Some(wanted),
+                    Err(e) => crate::debug!("draw failed: {e}"),
+                }
             }
 
             if !self.shown {
@@ -200,16 +367,16 @@ impl Widget {
 
     /// Target rectangle, in the coordinates `SetWindowPos` expects.
     fn place(&self, taskbar: HWND, config: &Config, dpi: u32) -> Option<(i32, i32, i32, i32)> {
-        let font = self.font.as_ref()?;
-        let content_w = font.pad * 2 + font.arrow_width + font.value_width;
-        let content_h = font.line_height * 2;
+        let fonts = self.fonts.as_ref()?;
+        let content_w = (fonts.pad * 2.0 + fonts.arrow_width + fonts.value_width).ceil() as i32;
+        let content_h = (fonts.line_height * 2.0).ceil() as i32;
         let bar = window_rect(taskbar)?;
         let notify_class = wide("TrayNotifyWnd");
         let notify = window_rect(unsafe {
             FindWindowExW(taskbar, null_mut(), notify_class.as_ptr(), null())
         })
         .filter(|r| r.right > r.left && r.bottom > r.top);
-        let gap = scale(4, dpi);
+        let gap = (4 * dpi / 96) as i32;
 
         let (x, y, w, h) = if bar.right - bar.left >= bar.bottom - bar.top {
             let x = match notify {
@@ -242,59 +409,20 @@ impl Widget {
         Some((origin.x, origin.y, w, h))
     }
 
-    fn ensure_font(&mut self, config: &Config, dpi: u32) {
-        let key = (
-            config.font_family.clone(),
-            config.font_size.to_bits(),
-            config.bold,
-            dpi,
-        );
-        if self.font.as_ref().is_some_and(|f| f.key == key) {
+    fn ensure_fonts(&mut self, config: &Config, dpi: u32) {
+        if self
+            .fonts
+            .as_ref()
+            .is_some_and(|f| f.key == font_key(config, dpi))
+        {
             return;
         }
-        unsafe {
-            let face = wide(&config.font_family);
-            let height = -((config.font_size * dpi as f32 / 72.0).round() as i32);
-            let handle = CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                if config.bold { FW_BOLD } else { FW_NORMAL } as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32,
-                (DEFAULT_PITCH | FF_DONTCARE) as u32,
-                face.as_ptr(),
-            );
-            SelectObject(self.dc, handle);
-            if let Some(old) = self.font.take() {
-                DeleteObject(old.handle);
+        match self.renderer.create_fonts(config, dpi) {
+            Ok(fonts) => {
+                self.fonts = Some(fonts);
+                self.drawn = None;
             }
-
-            let mut metrics: TEXTMETRICW = std::mem::zeroed();
-            GetTextMetricsW(self.dc, &mut metrics);
-            let arrow_width = text_width(self.dc, &format!("{ARROW_UP} "))
-                .max(text_width(self.dc, &format!("{ARROW_DOWN} ")));
-            let value_width = widest_samples()
-                .iter()
-                .map(|s| text_width(self.dc, s))
-                .max()
-                .unwrap_or(0);
-
-            self.font = Some(Font {
-                handle,
-                key,
-                line_height: metrics.tmHeight,
-                arrow_width,
-                value_width,
-                pad: scale(4, dpi),
-            });
-            self.drawn = None;
+            Err(e) => crate::debug!("font creation failed: {e}"),
         }
     }
 
@@ -309,7 +437,7 @@ impl Widget {
             info.bmiHeader.biCompression = BI_RGB;
             let mut bits: *mut c_void = null_mut();
             let bitmap = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bitmap.is_null() || bits.is_null() {
+            if bitmap.is_null() {
                 return;
             }
             SelectObject(self.dc, bitmap);
@@ -317,37 +445,64 @@ impl Widget {
                 DeleteObject(self.bitmap);
             }
             self.bitmap = bitmap;
-            self.bits = bits as *mut u32;
             self.bitmap_size = (w, h);
             self.drawn = None;
         }
     }
 
-    fn draw(&mut self, up: &str, down: &str, (r, g, b): (u8, u8, u8)) {
-        let Some(font) = &self.font else { return };
+    fn draw(&mut self, up: &str, down: &str, (r, g, b): (u8, u8, u8)) -> windows::core::Result<()> {
+        let Some(fonts) = &self.fonts else {
+            return Ok(());
+        };
         let (w, h) = self.bitmap_size;
+        let target = &self.renderer.target;
         unsafe {
-            let pixels = std::slice::from_raw_parts_mut(self.bits, (w * h) as usize);
-            pixels.fill(0);
-
-            // Draw white-on-black, then turn brightness into alpha.
-            SetBkMode(self.dc, TRANSPARENT as _);
-            SetTextColor(self.dc, 0x00FF_FFFF);
-            let top = (h - font.line_height * 2) / 2;
+            let bounds = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            target.BindDC(windows::Win32::Graphics::Gdi::HDC(self.dc), &bounds)?;
+            target.BeginDraw();
+            // Alpha 1/255 instead of 0 keeps the whole widget clickable.
+            target.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0 / 255.0,
+            }));
+            let brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: r as f32 / 255.0,
+                    g: g as f32 / 255.0,
+                    b: b as f32 / 255.0,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let top = ((h as f32 - fonts.line_height * 2.0) / 2.0).round();
             for (i, (arrow, value)) in [(ARROW_UP, up), (ARROW_DOWN, down)].iter().enumerate() {
-                let y = top + font.line_height * i as i32;
-                text_out(self.dc, font.pad, y, arrow);
-                text_out(self.dc, w - font.pad - text_width(self.dc, value), y, value);
+                let y = top + fonts.line_height * i as f32;
+                let rect = D2D_RECT_F {
+                    left: fonts.pad,
+                    top: y,
+                    right: w as f32 - fonts.pad,
+                    bottom: y + fonts.line_height,
+                };
+                for (text, format) in [(arrow, &fonts.arrows), (value, &fonts.values)] {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    target.DrawText(
+                        &text,
+                        format,
+                        &rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
-            GdiFlush();
-
-            let (r, g, b) = (r as u32, g as u32, b as u32);
-            for pixel in pixels.iter_mut() {
-                let p = *pixel;
-                // Alpha 1 instead of 0 keeps the whole widget clickable.
-                let a = ((p >> 16) & 0xFF).max((p >> 8) & 0xFF).max(p & 0xFF).max(1);
-                *pixel = (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255);
-            }
+            target.EndDraw(None, None)?;
 
             let size = SIZE { cx: w, cy: h };
             let source = POINT { x: 0, y: 0 };
@@ -369,6 +524,7 @@ impl Widget {
                 ULW_ALPHA,
             );
         }
+        Ok(())
     }
 }
 
@@ -382,21 +538,6 @@ impl Drop for Widget {
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
             }
-            if let Some(font) = self.font.take() {
-                DeleteObject(font.handle);
-            }
         }
     }
-}
-
-fn text_width(dc: HDC, text: &str) -> i32 {
-    let text: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE { cx: 0, cy: 0 };
-    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size) };
-    size.cx
-}
-
-fn text_out(dc: HDC, x: i32, y: i32, text: &str) {
-    let text: Vec<u16> = text.encode_utf16().collect();
-    unsafe { TextOutW(dc, x, y, text.as_ptr(), text.len() as i32) };
 }

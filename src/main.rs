@@ -7,6 +7,7 @@
 mod config;
 mod format;
 mod net;
+mod settings;
 mod sys;
 mod widget;
 
@@ -16,7 +17,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 use sys::wide;
 use widget::Widget;
 use windows_sys::Win32::Foundation::{
@@ -24,12 +25,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const HOST_CLASS: &str = "AnemonHost";
 const TIMER_ID: usize = 1;
 const WM_SHOW_MENU: u32 = WM_APP + 1;
+const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 
 const CMD_AUTOSTART: usize = 1;
 const CMD_SETTINGS: usize = 2;
@@ -43,8 +44,6 @@ struct App {
     instance: *mut c_void,
     host: HWND,
     config: Config,
-    config_modified: Option<SystemTime>,
-    config_checked: Instant,
     light_taskbar: bool,
     net: NetMonitor,
     sampled: Instant,
@@ -64,17 +63,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 impl App {
     fn tick(&mut self) {
-        if self.config_checked.elapsed() >= Duration::from_secs(1) {
-            self.config_checked = Instant::now();
-            let modified = config::modified();
-            if modified != self.config_modified {
-                self.config_modified = modified;
-                if let Ok(config) = config::load() {
-                    self.apply_config(config);
-                }
-            }
-        }
-
         let now = Instant::now();
         let seconds = now.duration_since(self.sampled).as_secs_f64().max(1e-3);
         self.sampled = now;
@@ -100,11 +88,20 @@ impl App {
         }
         self.net.set_interfaces(config.interfaces.clone());
         self.config = config;
+        if let Err(e) = config::save(&self.config) {
+            debug!("saving settings failed: {e}");
+        }
     }
+}
 
-    fn save_config(&mut self) {
-        let _ = config::save(&self.config);
-        self.config_modified = config::modified();
+/// Called by the Settings window on OK/Apply.
+fn apply_settings(config: &Config) {
+    with_app(|app| app.apply_config(config.clone()));
+}
+
+fn open_settings() {
+    if let Some((config, light)) = with_app(|app| (app.config.clone(), app.light_taskbar)) {
+        settings::show(&config, light, apply_settings);
     }
 }
 
@@ -123,11 +120,19 @@ unsafe extern "system" fn host_proc(
             show_menu(hwnd);
             0
         }
+        WM_SHOW_SETTINGS => {
+            open_settings();
+            0
+        }
         WM_SETTINGCHANGE => {
             with_app(|app| app.light_taskbar = sys::light_taskbar());
             0
         }
         WM_DESTROY => {
+            let dialog = settings::dialog();
+            if !dialog.is_null() {
+                DestroyWindow(dialog);
+            }
             with_app(|app| app.widget = None);
             PostQuitMessage(0);
             0
@@ -150,10 +155,15 @@ unsafe extern "system" fn widget_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let host = HOST.load(Ordering::Relaxed);
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_RBUTTONUP => {
-            PostMessageW(HOST.load(Ordering::Relaxed), WM_SHOW_MENU, 0, 0);
+            PostMessageW(host, WM_SHOW_MENU, 0, 0);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            PostMessageW(host, WM_SHOW_SETTINGS, 0, 0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -188,10 +198,11 @@ unsafe fn show_menu(host: HWND) {
     let title = wide(concat!("Anemon ", env!("CARGO_PKG_VERSION")));
     let interval = wide("Update interval");
     let autostart = wide("Start with Windows");
-    let settings = wide("Edit settings\u{2026}");
+    let settings = wide("Settings\u{2026}");
     let exit = wide("Exit");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, CMD_SETTINGS, settings.as_ptr());
     AppendMenuW(menu, MF_POPUP, intervals as usize, interval.as_ptr());
     AppendMenuW(
         menu,
@@ -199,9 +210,9 @@ unsafe fn show_menu(host: HWND) {
         CMD_AUTOSTART,
         autostart.as_ptr(),
     );
-    AppendMenuW(menu, MF_STRING, CMD_SETTINGS, settings.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
+    SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0);
 
     let mut cursor = POINT { x: 0, y: 0 };
     GetCursorPos(&mut cursor);
@@ -222,46 +233,29 @@ unsafe fn show_menu(host: HWND) {
         CMD_AUTOSTART => {
             sys::set_autostart(!sys::autostart_enabled());
         }
-        CMD_SETTINGS => {
-            let path = config::path();
-            if !path.exists() {
-                with_app(App::save_config);
-            }
-            let (verb, editor, file) = (
-                wide("open"),
-                wide("notepad.exe"),
-                wide(&format!("\"{}\"", path.display())),
-            );
-            ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                editor.as_ptr(),
-                file.as_ptr(),
-                null(),
-                SW_SHOWNORMAL,
-            );
-        }
+        CMD_SETTINGS => open_settings(),
         CMD_EXIT => {
             DestroyWindow(host);
         }
         c if (CMD_INTERVAL_BASE..CMD_INTERVAL_BASE + INTERVALS_MS.len()).contains(&c) => {
             let ms = INTERVALS_MS[c - CMD_INTERVAL_BASE];
             with_app(|app| {
-                let mut config = app.config.clone();
-                config.interval_ms = ms;
+                let config = Config {
+                    interval_ms: ms,
+                    ..app.config.clone()
+                };
                 app.apply_config(config);
-                app.save_config();
             });
         }
         _ => {}
     }
 }
 
-fn register_class(instance: *mut c_void, name: &[u16], proc_: WNDPROC) {
+fn register_class(instance: *mut c_void, name: &[u16], style: u32, proc_: WNDPROC) {
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
+            style,
             lpfnWndProc: proc_,
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -282,14 +276,23 @@ fn main() {
         let mutex_name = wide("Local\\Anemon.NetworkMonitor");
         let mutex = CreateMutexW(null(), 1, mutex_name.as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
-            return; // Already running.
+            // Already running (e.g. started again from the Start menu):
+            // open the Settings window of the running instance.
+            let host_class = wide(HOST_CLASS);
+            let host = FindWindowW(host_class.as_ptr(), null());
+            if !host.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(host, WM_SHOW_SETTINGS, 0, 0);
+            }
+            return;
         }
 
+        settings::init_common_controls();
         let instance = GetModuleHandleW(null());
         let host_class = wide(HOST_CLASS);
         let widget_class = wide(widget::CLASS_NAME);
-        register_class(instance, &host_class, Some(host_proc));
-        register_class(instance, &widget_class, Some(widget_proc));
+        register_class(instance, &host_class, 0, Some(host_proc));
+        register_class(instance, &widget_class, CS_DBLCLKS, Some(widget_proc));
 
         // A hidden top-level window: receives timers, menu commands and the
         // broadcasts (theme changes, TaskbarCreated) that child windows miss.
@@ -312,13 +315,11 @@ fn main() {
         }
         HOST.store(host, Ordering::Relaxed);
 
-        let config = config::load().unwrap_or_default();
+        let config = config::load();
         let taskbar_created_name = wide("TaskbarCreated");
         let app = App {
             instance,
             host,
-            config_modified: config::modified(),
-            config_checked: Instant::now(),
             light_taskbar: sys::light_taskbar(),
             net: NetMonitor::new(config.interfaces.clone()),
             sampled: Instant::now(),
@@ -332,6 +333,10 @@ fn main() {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let dialog = settings::dialog();
+            if !dialog.is_null() && IsDialogMessageW(dialog, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

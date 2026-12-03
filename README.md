@@ -29,26 +29,23 @@ Then start **Anemon** from the Start menu. Or download the zip from [Releases](h
 
 Right-click the speeds on the taskbar for:
 
+- **Settings…**
 - **Update interval**: 250 ms, 500 ms, 1 s, 2 s, 5 s
 - **Start with Windows**
-- **Edit settings…** (opens the config file in Notepad)
 - **Exit**
 
 ## Settings
 
-Settings live in `%APPDATA%\Anemon\config.toml` and are applied automatically when you save the file.
+Open the Settings window by double-clicking the speeds, choosing **Settings…** from the right-click menu, or starting Anemon again from the Start menu while it is running. It lets you change:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `interval_ms` | `250` | Refresh interval in milliseconds (100–10000) |
-| `font_family` | `"Segoe UI"` | Font |
-| `font_size` | `9.0` | Font size in points |
-| `bold` | `false` | Bold text |
-| `text_color` | `"auto"` | `"auto"` follows the taskbar theme, or `"#RRGGBB"` |
-| `unit_base` | `1024` | `1024` (1 KB = 1024 B) or `1000` |
-| `position` | `"right"` | `"right"` (next to the tray) or `"left"` |
-| `offset_x` | `0` | Extra horizontal shift in pixels |
-| `interfaces` | `[]` | Adapter names to count, e.g. `["Wi-Fi"]`. Empty = all physical adapters |
+- Update interval (100–10000 ms)
+- Font (family, size, weight, italic) and text color (follows the taskbar theme by default)
+- Units: 1 KB = 1024 bytes or 1000 bytes
+- Position: next to the system tray or at the left edge, plus a pixel shift
+- Which network adapters are counted (default: all physical adapters)
+- Start with Windows
+
+Settings are saved to `%APPDATA%\Anemon\config.toml`.
 
 ## Build
 

@@ -20,8 +20,8 @@
     "script": "if ($cmd -eq 'uninstall') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Anemon' -ErrorAction SilentlyContinue }"
   },
   "notes": [
-    "Start Anemon from the Start menu. Right-click the speeds on the taskbar for options.",
-    "Settings: %APPDATA%\\Anemon\\config.toml"
+    "Start Anemon from the Start menu.",
+    "Double-click the speeds on the taskbar to open Settings, or right-click them for the menu."
   ],
   "checkver": "github",
   "autoupdate": {

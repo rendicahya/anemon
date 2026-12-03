@@ -79,6 +79,53 @@ impl NetMonitor {
     }
 }
 
+pub struct Adapter {
+    pub name: String,
+    pub description: String,
+    pub physical: bool,
+    pub connected: bool,
+}
+
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+/// Adapters worth offering in the Settings window: physical ones plus any
+/// connected virtual adapter (VPN, Hyper-V switch, ...). Sorted by name.
+pub fn list_adapters() -> Vec<Adapter> {
+    let mut adapters = Vec::new();
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return adapters;
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let physical = flags & FLAG_HARDWARE_INTERFACE != 0;
+            let connected = row.OperStatus == IF_OPER_STATUS_UP;
+            if flags & FLAG_FILTER_INTERFACE != 0
+                || row.Type == IF_TYPE_SOFTWARE_LOOPBACK
+                || !(physical || connected)
+            {
+                continue;
+            }
+            let name = String::from_utf16_lossy(until_nul(&row.Alias));
+            if name.is_empty() || adapters.iter().any(|a: &Adapter| a.name == name) {
+                continue;
+            }
+            adapters.push(Adapter {
+                name,
+                description: String::from_utf16_lossy(until_nul(&row.Description)),
+                physical,
+                connected,
+            });
+        }
+        FreeMibTable(table as *const _);
+    }
+    adapters.sort_by_key(|a| a.name.to_lowercase());
+    adapters
+}
+
 fn until_nul(s: &[u16]) -> &[u16] {
     let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     &s[..end]
