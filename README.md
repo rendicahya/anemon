@@ -19,8 +19,8 @@ Anemon shows your current **download and upload speed right on the Windows taskb
 With [Scoop](https://scoop.sh):
 
 ```powershell
-scoop bucket add anemon https://github.com/rendicahya/anemon
-scoop install anemon/anemon
+scoop bucket add personal https://github.com/rendicahya/scoop-bucket
+scoop install personal/anemon
 ```
 
 Then start **Anemon** from the Start menu. Or download the zip from [Releases](https://github.com/rendicahya/anemon/releases) and run `anemon.exe`.
@@ -62,7 +62,7 @@ Set the environment variable `ANEMON_DEBUG=1` to write diagnostics to `%TEMP%\an
 1. Bump `version` in `Cargo.toml` and commit.
 2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
 
-The release workflow builds the zip, publishes the GitHub release, and updates `bucket/anemon.json` with the new version and hash.
+The release workflow builds the zip and publishes the GitHub release. The Scoop manifest lives in [rendicahya/scoop-bucket](https://github.com/rendicahya/scoop-bucket); its Excavator workflow updates `bucket/anemon.json` within about 4 hours (or run it now with `gh workflow run excavator.yml -R rendicahya/scoop-bucket`).
 
 ## License
 
