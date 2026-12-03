@@ -13,11 +13,10 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const ID_INTERVAL: u16 = 1001;
-const ID_INTERVAL_SPIN: u16 = 1002;
 const ID_FONT_LABEL: u16 = 1003;
 const ID_FONT: u16 = 1004;
 const ID_AUTO_COLOR: u16 = 1005;
@@ -46,6 +45,8 @@ struct State {
     brush: HBRUSH,
     custom_colors: [u32; 16],
     adapters: Vec<String>,
+    /// Values behind the interval drop-down's entries.
+    intervals: Vec<u32>,
     on_apply: fn(&Config),
 }
 
@@ -79,6 +80,7 @@ pub fn show(config: &Config, light_taskbar: bool, on_apply: fn(&Config)) {
                 brush: null_mut(),
                 custom_colors: [0x00FF_FFFF; 16],
                 adapters: Vec::new(),
+                intervals: Vec::new(),
                 on_apply,
             })
         });
@@ -236,27 +238,7 @@ fn template() -> Vec<u32> {
         112,
     );
     t.label("Update every:", 16, 20, 70);
-    t.item(
-        Class::Edit,
-        "",
-        ID_INTERVAL,
-        edit | ES_NUMBER as u32,
-        90,
-        18,
-        52,
-        13,
-    );
-    t.item(
-        Class::Named("msctls_updown32"),
-        "",
-        ID_INTERVAL_SPIN,
-        spin,
-        0,
-        0,
-        0,
-        0,
-    );
-    t.label("milliseconds", 147, 20, 60);
+    t.item(Class::ComboBox, "", ID_INTERVAL, combo, 90, 18, 70, 100);
 
     t.label("Font:", 16, 39, 70);
     t.item(
@@ -457,16 +439,19 @@ unsafe fn init(hwnd: HWND) {
         return;
     };
 
-    let interval_spin = item(hwnd, ID_INTERVAL_SPIN);
-    SendMessageW(
-        interval_spin,
-        UDM_SETRANGE32,
-        config::MIN_INTERVAL_MS as usize,
-        config::MAX_INTERVAL_MS as isize,
-    );
-    let accel = [UDACCEL { nSec: 0, nInc: 50 }];
-    SendMessageW(interval_spin, UDM_SETACCEL, 1, accel.as_ptr() as isize);
-    SendMessageW(interval_spin, UDM_SETPOS32, 0, config.interval_ms as isize);
+    // A value set outside the usual choices (e.g. in the file) stays selectable.
+    let mut intervals = config::INTERVAL_CHOICES_MS.to_vec();
+    if !intervals.contains(&config.interval_ms) {
+        intervals.push(config.interval_ms);
+        intervals.sort_unstable();
+    }
+    for ms in &intervals {
+        let text = wide(&config::interval_label(*ms));
+        send(hwnd, ID_INTERVAL, CB_ADDSTRING, 0, text.as_ptr() as isize);
+    }
+    let selected = intervals.iter().position(|&ms| ms == config.interval_ms);
+    send(hwnd, ID_INTERVAL, CB_SETCURSEL, selected.unwrap_or(0), 0);
+    with_state(|s| s.intervals = intervals);
 
     let offset_spin = item(hwnd, ID_OFFSET_SPIN);
     SendMessageW(
@@ -518,6 +503,20 @@ unsafe fn init(hwnd: HWND) {
             BST_UNCHECKED
         },
     );
+
+    // Filling the controls above sent change notifications; nothing has
+    // been changed by the user yet.
+    set_dirty(hwnd, false);
+}
+
+/// Enables Apply when there are unapplied changes. Disabling it while it has
+/// the keyboard focus would strand the focus, so it moves to OK first.
+unsafe fn set_dirty(hwnd: HWND, dirty: bool) {
+    let apply = item(hwnd, ID_APPLY);
+    if !dirty && GetFocus() == apply {
+        SendMessageW(hwnd, WM_NEXTDLGCTL, item(hwnd, IDOK as u16) as usize, 1);
+    }
+    EnableWindow(apply, dirty as i32);
 }
 
 unsafe fn fill_adapters(hwnd: HWND, config: &Config) {
@@ -606,11 +605,11 @@ unsafe fn apply(hwnd: HWND) {
     let Some(mut config) = with_state(|s| s.config.clone()) else {
         return;
     };
-    let mut ok = 0;
-    let interval = GetDlgItemInt(hwnd, ID_INTERVAL as i32, &mut ok, 0);
-    if ok != 0 {
-        config.interval_ms = interval;
+    let selected = send(hwnd, ID_INTERVAL, CB_GETCURSEL, 0, 0);
+    if let Some(Some(ms)) = with_state(|s| s.intervals.get(selected as usize).copied()) {
+        config.interval_ms = ms;
     }
+    let mut ok = 0;
     let offset = GetDlgItemInt(hwnd, ID_OFFSET as i32, &mut ok, 1) as i32;
     if ok != 0 {
         config.offset_x = offset;
@@ -643,12 +642,6 @@ unsafe fn apply(hwnd: HWND) {
     let config = config.sanitized();
     // Show the values that were actually applied (after clamping).
     SendMessageW(
-        item(hwnd, ID_INTERVAL_SPIN),
-        UDM_SETPOS32,
-        0,
-        config.interval_ms as isize,
-    );
-    SendMessageW(
         item(hwnd, ID_OFFSET_SPIN),
         UDM_SETPOS32,
         0,
@@ -666,6 +659,7 @@ unsafe fn apply(hwnd: HWND) {
     }) {
         on_apply(&config);
     }
+    set_dirty(hwnd, false);
 }
 
 unsafe fn choose_font(hwnd: HWND) {
@@ -719,6 +713,7 @@ unsafe fn choose_font(hwnd: HWND) {
     });
     if let Some(description) = description {
         set_text(hwnd, ID_FONT_LABEL, &description);
+        set_dirty(hwnd, true);
     }
 }
 
@@ -737,6 +732,7 @@ unsafe fn choose_color(hwnd: HWND) {
     if chosen {
         let c = dialog.rgbResult;
         set_swatch(hwnd, (c as u8, (c >> 8) as u8, (c >> 16) as u8));
+        set_dirty(hwnd, true);
     }
 }
 
@@ -754,9 +750,27 @@ unsafe extern "system" fn dialog_proc(
         WM_CTLCOLORSTATIC if lparam as HWND == item(hwnd, ID_SWATCH) => {
             with_state(|s| s.brush as isize).unwrap_or(0)
         }
+        WM_NOTIFY => {
+            let header = &*(lparam as *const NMHDR);
+            if header.idFrom == ID_ADAPTERS as usize && header.code == LVN_ITEMCHANGED {
+                let change = &*(lparam as *const NMLISTVIEW);
+                if change.uChanged & LVIF_STATE != 0
+                    && (change.uNewState ^ change.uOldState) & LVIS_STATEIMAGEMASK != 0
+                {
+                    set_dirty(hwnd, true);
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as u16;
+            let code = (wparam >> 16 & 0xFFFF) as u32;
             match id {
+                ID_INTERVAL | ID_UNITS | ID_POSITION if code == CBN_SELCHANGE => {
+                    set_dirty(hwnd, true)
+                }
+                ID_OFFSET if code == EN_CHANGE => set_dirty(hwnd, true),
+                ID_AUTOSTART => set_dirty(hwnd, true),
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);
@@ -774,6 +788,7 @@ unsafe extern "system" fn dialog_proc(
                         let light = with_state(|s| s.light_taskbar).unwrap_or(false);
                         set_swatch(hwnd, Config::default().color(light));
                     }
+                    set_dirty(hwnd, true);
                 }
                 _ => return 0,
             }

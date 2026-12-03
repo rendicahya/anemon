@@ -30,7 +30,7 @@ Then start **Anemon** from the Start menu. Or download the zip from [Releases](h
 Right-click the speeds on the taskbar for:
 
 - **Settings…**
-- **Update interval**: 250 ms, 500 ms, 1 s, 2 s, 5 s
+- **Update interval**: 100 ms, 250 ms, 500 ms, 1 s, 2 s, 5 s
 - **Start with Windows**
 - **Exit**
 
@@ -38,7 +38,7 @@ Right-click the speeds on the taskbar for:
 
 Open the Settings window by double-clicking the speeds, choosing **Settings…** from the right-click menu, or starting Anemon again from the Start menu while it is running. It lets you change:
 
-- Update interval (100–10000 ms)
+- Update interval: 100 ms, 250 ms, 500 ms, 1 s, 2 s or 5 s
 - Font (family, size, weight, italic) and text color (follows the taskbar theme by default)
 - Units: 1 KB = 1024 bytes or 1000 bytes
 - Position: next to the system tray or at the left edge, plus a pixel shift

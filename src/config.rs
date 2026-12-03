@@ -54,6 +54,18 @@ pub const MIN_FONT_SIZE: f32 = 5.0;
 pub const MAX_FONT_SIZE: f32 = 30.0;
 pub const MAX_OFFSET: i32 = 2000;
 
+/// Update intervals offered in the menu and the Settings window.
+pub const INTERVAL_CHOICES_MS: [u32; 6] = [100, 250, 500, 1000, 2000, 5000];
+
+/// "250 ms", "1 s", "1.5 s".
+pub fn interval_label(ms: u32) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{} s", ms as f64 / 1000.0)
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str::<Config>(text).map(Config::sanitized)
@@ -178,6 +190,13 @@ mod tests {
         assert_eq!(config.unit_base, 1024);
         assert_eq!(config.position, "right");
         assert_eq!(config.font_family, DEFAULT_FONT);
+    }
+
+    #[test]
+    fn interval_labels() {
+        assert_eq!(interval_label(250), "250 ms");
+        assert_eq!(interval_label(1000), "1 s");
+        assert_eq!(interval_label(1500), "1.5 s");
     }
 
     #[test]

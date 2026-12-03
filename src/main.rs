@@ -36,7 +36,6 @@ const CMD_AUTOSTART: usize = 1;
 const CMD_SETTINGS: usize = 2;
 const CMD_EXIT: usize = 3;
 const CMD_INTERVAL_BASE: usize = 100;
-const INTERVALS_MS: [u32; 5] = [250, 500, 1000, 2000, 5000];
 
 static HOST: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
@@ -170,14 +169,6 @@ unsafe extern "system" fn widget_proc(
     }
 }
 
-fn interval_label(ms: u32) -> String {
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else {
-        format!("{} s", ms / 1000)
-    }
-}
-
 unsafe fn show_menu(host: HWND) {
     let Some(current) = with_app(|app| app.config.interval_ms) else {
         return;
@@ -186,8 +177,8 @@ unsafe fn show_menu(host: HWND) {
 
     let menu = CreatePopupMenu();
     let intervals = CreatePopupMenu();
-    for (i, ms) in INTERVALS_MS.iter().enumerate() {
-        let label = wide(&interval_label(*ms));
+    for (i, ms) in config::INTERVAL_CHOICES_MS.iter().enumerate() {
+        let label = wide(&config::interval_label(*ms));
         AppendMenuW(
             intervals,
             MF_STRING | checked(*ms == current),
@@ -212,7 +203,6 @@ unsafe fn show_menu(host: HWND) {
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
-    SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0);
 
     let mut cursor = POINT { x: 0, y: 0 };
     GetCursorPos(&mut cursor);
@@ -237,8 +227,10 @@ unsafe fn show_menu(host: HWND) {
         CMD_EXIT => {
             DestroyWindow(host);
         }
-        c if (CMD_INTERVAL_BASE..CMD_INTERVAL_BASE + INTERVALS_MS.len()).contains(&c) => {
-            let ms = INTERVALS_MS[c - CMD_INTERVAL_BASE];
+        c if (CMD_INTERVAL_BASE..CMD_INTERVAL_BASE + config::INTERVAL_CHOICES_MS.len())
+            .contains(&c) =>
+        {
+            let ms = config::INTERVAL_CHOICES_MS[c - CMD_INTERVAL_BASE];
             with_app(|app| {
                 let config = Config {
                     interval_ms: ms,
