@@ -1,0 +1,37 @@
+{
+  "version": "0.1.0",
+  "description": "Anemon: A network monitor. Shows live download/upload speed on the Windows taskbar.",
+  "homepage": "https://github.com/rendicahya/anemon",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/rendicahya/anemon/releases/download/v0.1.0/anemon-0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "shortcuts": [
+    [
+      "anemon.exe",
+      "Anemon"
+    ]
+  ],
+  "pre_uninstall": "Stop-Process -Name anemon -Force -ErrorAction SilentlyContinue",
+  "uninstaller": {
+    "script": "if ($cmd -eq 'uninstall') { Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Anemon' -ErrorAction SilentlyContinue }"
+  },
+  "notes": [
+    "Start Anemon from the Start menu. Right-click the speeds on the taskbar for options.",
+    "Settings: %APPDATA%\\Anemon\\config.toml"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/rendicahya/anemon/releases/download/v$version/anemon-$version-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}
