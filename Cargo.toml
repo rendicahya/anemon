@@ -1,6 +1,6 @@
 [package]
 name = "anemon"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Anemon: A network monitor. Shows live download/upload speed on the Windows taskbar."
 license = "MIT"
