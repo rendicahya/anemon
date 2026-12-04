@@ -7,7 +7,7 @@ Anemon shows your current **download and upload speed right on the Windows taskb
 ↓ 5.51 MB/s
 ```
 
-- Refreshes every 250 ms by default (configurable).
+- Refreshes every second by default (configurable).
 - Units switch automatically: B/s → KB/s → MB/s → GB/s (bytes, 1 KB = 1024 bytes by default).
 - Embedded in the taskbar next to the system tray, so it follows auto-hide and fullscreen apps.
 - Text colour follows the taskbar theme (light/dark), or pick your own.

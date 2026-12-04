@@ -103,6 +103,28 @@ pub fn show(config: &Config, light_taskbar: bool, on_apply: fn(&Config)) {
     }
 }
 
+/// Shows the app icon in the title bar and the Alt+Tab / taskbar button.
+unsafe fn set_icons(hwnd: HWND) {
+    let instance = GetModuleHandleW(null());
+    for (kind, metric_x, metric_y) in [
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+        (ICON_BIG, SM_CXICON, SM_CYICON),
+    ] {
+        // Shared icons are owned by the system: no DestroyIcon needed.
+        let icon = LoadImageW(
+            instance,
+            crate::APP_ICON_ID as usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(metric_x),
+            GetSystemMetrics(metric_y),
+            LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, kind as WPARAM, icon as LPARAM);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dialog template
 // ---------------------------------------------------------------------------
@@ -744,6 +766,7 @@ unsafe extern "system" fn dialog_proc(
 ) -> isize {
     match msg {
         WM_INITDIALOG => {
+            set_icons(hwnd);
             init(hwnd);
             1
         }

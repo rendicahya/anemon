@@ -28,6 +28,8 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const HOST_CLASS: &str = "AnemonHost";
+/// Resource ID of the icon embedded by `build.rs` (`assets/anemon.rc`).
+pub const APP_ICON_ID: u16 = 1;
 const TIMER_ID: usize = 1;
 const WM_SHOW_MENU: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
@@ -252,7 +254,7 @@ fn register_class(instance: *mut c_void, name: &[u16], style: u32, proc_: WNDPRO
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: null_mut(),
+            hIcon: LoadIconW(instance, APP_ICON_ID as usize as *const u16),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),

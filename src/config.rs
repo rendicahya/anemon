@@ -34,7 +34,7 @@ pub const DEFAULT_FONT: &str = "Segoe UI";
 impl Default for Config {
     fn default() -> Self {
         Self {
-            interval_ms: 250,
+            interval_ms: 1000,
             font_family: DEFAULT_FONT.into(),
             font_size: 9.0,
             font_weight: 400,
