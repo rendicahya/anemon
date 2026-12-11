@@ -1,12 +1,13 @@
 # Anemon: A network monitor
 
-Anemon shows your current **download and upload speed right on the Windows taskbar**, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
+Anemon shows your current **download and upload speed right on the Windows taskbar**, along with RAM usage and CPU temperature, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
 
 ```
-↑  171 KB/s
-↓ 5.51 MB/s
+↑  171 KB/s  RAM  45%
+↓ 5.51 MB/s  CPU  52°C
 ```
 
+- Also shows the RAM usage and CPU temperature (each can be hidden in Settings).
 - Refreshes every second by default (configurable).
 - Units switch automatically: B/s → KB/s → MB/s → GB/s (bytes, 1 KB = 1024 bytes by default).
 - Embedded in the taskbar next to the system tray, so it follows auto-hide and fullscreen apps.
@@ -43,9 +44,19 @@ Open the Settings window by double-clicking the speeds, choosing **Settings…**
 - Units: 1 KB = 1024 bytes or 1000 bytes
 - Position: next to the system tray or at the left edge, plus a pixel shift
 - Which network adapters are counted (default: all physical adapters)
+- Whether the RAM usage and CPU temperature are shown
 - Start with Windows
 
 Settings are saved to `%APPDATA%\Anemon\config.toml`.
+
+## CPU temperature
+
+Windows has no API for the real CPU temperature without a kernel driver, and Anemon does not install one. It reads the temperature from:
+
+1. [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (or OpenHardwareMonitor) while it is running: the CPU package sensor on Intel, Tctl/Tdie on AMD. Install it with `scoop install extras/librehardwaremonitor`, then in its Options menu turn on "Run On Windows Startup" and "Start Minimized".
+2. Otherwise, the ACPI thermal zone. It is accurate on many laptops, but many desktop boards report a fixed value there (often 28 °C).
+
+`--°C` means neither source gave a reading.
 
 ## Build
 

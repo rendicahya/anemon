@@ -27,6 +27,10 @@ pub struct Config {
     pub offset_x: i32,
     /// Adapter names to count (e.g. `["Wi-Fi"]`). Empty = all physical adapters.
     pub interfaces: Vec<String>,
+    /// Show the RAM usage in percent next to the speeds.
+    pub show_ram: bool,
+    /// Show the CPU temperature in °C next to the speeds.
+    pub show_cpu_temp: bool,
 }
 
 pub const DEFAULT_FONT: &str = "Segoe UI";
@@ -44,6 +48,8 @@ impl Default for Config {
             position: "right".into(),
             offset_x: 0,
             interfaces: Vec::new(),
+            show_ram: true,
+            show_cpu_temp: true,
         }
     }
 }
@@ -177,6 +183,7 @@ mod tests {
             text_color: "#00FF80".into(),
             position: "left".into(),
             offset_x: -12,
+            show_ram: false,
             ..Config::default()
         };
         assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);

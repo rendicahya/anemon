@@ -29,6 +29,8 @@ const ID_OFFSET_SPIN: u16 = 1011;
 const ID_ADAPTERS: u16 = 1012;
 const ID_AUTOSTART: u16 = 1013;
 const ID_APPLY: u16 = 1014;
+const ID_SHOW_RAM: u16 = 1015;
+const ID_SHOW_CPU: u16 = 1016;
 const ID_STATIC: u16 = 0xFFFF;
 
 // Static control styles (windows-sys keeps these in SystemServices).
@@ -247,7 +249,7 @@ fn template() -> Vec<u32> {
     let check = BS_AUTOCHECKBOX as u32 | tab;
     let combo = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | tab;
 
-    let mut t = Template::new("Anemon Settings", 280, 290);
+    let mut t = Template::new("Anemon Settings", 280, 320);
 
     t.item(
         Class::Button,
@@ -257,7 +259,7 @@ fn template() -> Vec<u32> {
         7,
         4,
         266,
-        112,
+        142,
     );
     t.label("Update every:", 16, 20, 70);
     t.item(Class::ComboBox, "", ID_INTERVAL, combo, 90, 18, 70, 100);
@@ -334,13 +336,45 @@ fn template() -> Vec<u32> {
         0,
     );
 
+    t.label("Also show:", 16, 115, 70);
+    t.item(
+        Class::Button,
+        "RAM usage",
+        ID_SHOW_RAM,
+        check,
+        90,
+        114,
+        60,
+        10,
+    );
+    t.item(
+        Class::Button,
+        "CPU temperature",
+        ID_SHOW_CPU,
+        check,
+        155,
+        114,
+        80,
+        10,
+    );
+    t.item(
+        Class::Static,
+        "For an accurate CPU temperature, keep LibreHardwareMonitor running.",
+        ID_STATIC,
+        SS_LEFT,
+        16,
+        129,
+        249,
+        8,
+    );
+
     t.item(
         Class::Button,
         "Network adapters",
         ID_STATIC,
         BS_GROUPBOX as u32,
         7,
-        122,
+        152,
         266,
         126,
     );
@@ -350,7 +384,7 @@ fn template() -> Vec<u32> {
         ID_STATIC,
         SS_LEFT,
         16,
-        135,
+        165,
         249,
         16,
     );
@@ -360,7 +394,7 @@ fn template() -> Vec<u32> {
         ID_ADAPTERS,
         LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | tab,
         16,
-        154,
+        184,
         249,
         86,
     );
@@ -371,7 +405,7 @@ fn template() -> Vec<u32> {
         ID_AUTOSTART,
         check,
         9,
-        256,
+        286,
         120,
         10,
     );
@@ -381,7 +415,7 @@ fn template() -> Vec<u32> {
         IDOK as u16,
         BS_DEFPUSHBUTTON as u32 | tab,
         115,
-        270,
+        300,
         50,
         14,
     );
@@ -391,11 +425,11 @@ fn template() -> Vec<u32> {
         IDCANCEL as u16,
         button,
         169,
-        270,
+        300,
         50,
         14,
     );
-    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 270, 50, 14);
+    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 300, 50, 14);
     t.finish()
 }
 
@@ -512,6 +546,17 @@ unsafe fn init(hwnd: HWND) {
             send(hwnd, id, CB_ADDSTRING, 0, text.as_ptr() as isize);
         }
         send(hwnd, id, CB_SETCURSEL, selected, 0);
+    }
+
+    for (id, on) in [
+        (ID_SHOW_RAM, config.show_ram),
+        (ID_SHOW_CPU, config.show_cpu_temp),
+    ] {
+        CheckDlgButton(
+            hwnd,
+            id as i32,
+            if on { BST_CHECKED } else { BST_UNCHECKED },
+        );
     }
 
     fill_adapters(hwnd, &config);
@@ -646,6 +691,8 @@ unsafe fn apply(hwnd: HWND) {
     } else {
         "right".into()
     };
+    config.show_ram = IsDlgButtonChecked(hwnd, ID_SHOW_RAM as i32) == BST_CHECKED;
+    config.show_cpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_CPU as i32) == BST_CHECKED;
     let auto = IsDlgButtonChecked(hwnd, ID_AUTO_COLOR as i32) == BST_CHECKED;
     let color = with_state(|s| s.color).unwrap_or((255, 255, 255));
     config.set_custom_color(if auto { None } else { Some(color) });
@@ -793,7 +840,7 @@ unsafe extern "system" fn dialog_proc(
                     set_dirty(hwnd, true)
                 }
                 ID_OFFSET if code == EN_CHANGE => set_dirty(hwnd, true),
-                ID_AUTOSTART => set_dirty(hwnd, true),
+                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU => set_dirty(hwnd, true),
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);

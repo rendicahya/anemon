@@ -51,9 +51,37 @@ pub fn widest_samples() -> Vec<String> {
         .collect()
 }
 
+/// `"45%"`.
+pub fn format_percent(percent: u32) -> String {
+    format!("{}%", percent.min(100))
+}
+
+/// `"52°C"`, or `"--°C"` when there is no reading.
+pub fn format_celsius(celsius: Option<f32>) -> String {
+    match celsius {
+        Some(c) if c.is_finite() => format!("{:.0}\u{B0}C", c.clamp(-99.0, 999.0)),
+        _ => "--\u{B0}C".into(),
+    }
+}
+
+/// Strings at least as wide as any `format_percent`/`format_celsius` output.
+pub fn widest_stat_samples() -> [&'static str; 3] {
+    ["100%", "188\u{B0}C", "--\u{B0}C"]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_rate;
+    use super::{format_celsius, format_percent, format_rate};
+
+    #[test]
+    fn stats() {
+        assert_eq!(format_percent(45), "45%");
+        assert_eq!(format_percent(250), "100%");
+        assert_eq!(format_celsius(Some(52.4)), "52\u{B0}C");
+        assert_eq!(format_celsius(Some(52.6)), "53\u{B0}C");
+        assert_eq!(format_celsius(None), "--\u{B0}C");
+        assert_eq!(format_celsius(Some(f32::NAN)), "--\u{B0}C");
+    }
 
     #[test]
     fn bytes() {

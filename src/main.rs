@@ -1,12 +1,14 @@
 //! Anemon: A network monitor.
 //!
-//! Shows the current download and upload speed on the Windows taskbar.
+//! Shows the current download and upload speed on the Windows taskbar, and
+//! optionally the RAM usage and CPU temperature.
 
 #![windows_subsystem = "windows"]
 
 mod config;
 mod format;
 mod net;
+mod sensors;
 mod settings;
 mod sys;
 mod widget;
@@ -19,7 +21,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Instant;
 use sys::wide;
-use widget::Widget;
+use widget::{Column, Widget};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -71,13 +73,26 @@ impl App {
         let base = self.config.unit_base as f64;
         let down = format::format_rate(received as f64 / seconds, base);
         let up = format::format_rate(sent as f64 / seconds, base);
+        let mut columns = vec![Column::Network { up, down }];
+        let mut stats = Vec::new();
+        if self.config.show_ram {
+            let ram = sensors::ram_percent().map_or_else(|| "--%".into(), format::format_percent);
+            stats.push((widget::LABEL_RAM, ram));
+        }
+        if self.config.show_cpu_temp {
+            let temperature = format::format_celsius(sensors::cpu_temperature());
+            stats.push((widget::LABEL_CPU, temperature));
+        }
+        if !stats.is_empty() {
+            columns.push(Column::Stats(stats));
+        }
 
         if self.widget.is_none() {
             self.widget = Widget::new(self.instance);
         }
         let color = self.config.color(self.light_taskbar);
         if let Some(widget) = &mut self.widget {
-            if !widget.update(&self.config, &up, &down, color) {
+            if !widget.update(&self.config, &columns, color) {
                 self.widget = None;
             }
         }
@@ -88,6 +103,7 @@ impl App {
             unsafe { SetTimer(self.host, TIMER_ID, config.interval_ms, None) };
         }
         self.net.set_interfaces(config.interfaces.clone());
+        sensors::set_temperature_enabled(config.show_cpu_temp);
         self.config = config;
         if let Err(e) = config::save(&self.config) {
             debug!("saving settings failed: {e}");
@@ -310,6 +326,7 @@ fn main() {
         HOST.store(host, Ordering::Relaxed);
 
         let config = config::load();
+        sensors::set_temperature_enabled(config.show_cpu_temp);
         let taskbar_created_name = wide("TaskbarCreated");
         let app = App {
             instance,

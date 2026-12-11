@@ -8,7 +8,7 @@
 //! which gives properly antialiased text with real per-pixel alpha.
 
 use crate::config::{Config, DEFAULT_FONT};
-use crate::format::widest_samples;
+use crate::format::{widest_samples, widest_stat_samples};
 use crate::sys::wide;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -39,6 +39,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const CLASS_NAME: &str = "AnemonWidget";
 const ARROW_UP: &str = "\u{2191}";
 const ARROW_DOWN: &str = "\u{2193}";
+pub const LABEL_RAM: &str = "RAM";
+pub const LABEL_CPU: &str = "CPU";
+
+/// One column of text on the widget. Lines are a left-aligned label and a
+/// right-aligned value; every column has a fixed width so it does not jitter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Column {
+    /// Upload and download speed.
+    Network { up: String, down: String },
+    /// RAM usage, CPU temperature: (label, value).
+    Stats(Vec<(&'static str, String)>),
+}
+
+impl Column {
+    fn lines(&self) -> Vec<(&str, &str)> {
+        match self {
+            Column::Network { up, down } => vec![(ARROW_UP, up), (ARROW_DOWN, down)],
+            Column::Stats(lines) => lines.iter().map(|(l, v)| (*l, v.as_str())).collect(),
+        }
+    }
+}
 
 type FontKey = (String, u32, i32, bool, u32);
 
@@ -49,7 +70,36 @@ struct Fonts {
     line_height: f32,
     arrow_width: f32,
     value_width: f32,
+    stat_label_width: f32,
+    stat_value_width: f32,
     pad: f32,
+}
+
+impl Fonts {
+    /// (label width, value width) of a column.
+    fn widths(&self, column: &Column) -> (f32, f32) {
+        match column {
+            Column::Network { .. } => (self.arrow_width, self.value_width),
+            Column::Stats(_) => (self.stat_label_width, self.stat_value_width),
+        }
+    }
+
+    /// Space between two columns.
+    fn gap(&self) -> f32 {
+        self.pad * 2.0
+    }
+
+    /// Width of the columns laid out side by side, without the outer padding.
+    fn row_width(&self, columns: &[Column]) -> f32 {
+        let widths: f32 = columns
+            .iter()
+            .map(|c| {
+                let (label, value) = self.widths(c);
+                label + value
+            })
+            .sum();
+        widths + self.gap() * columns.len().saturating_sub(1) as f32
+    }
 }
 
 struct Renderer {
@@ -170,6 +220,12 @@ impl Renderer {
             .iter()
             .map(|s| measure(s))
             .fold(0.0, f32::max);
+        let stat_label_width =
+            measure(&format!("{LABEL_RAM} ")).max(measure(&format!("{LABEL_CPU} ")));
+        let stat_value_width = widest_stat_samples()
+            .iter()
+            .map(|s| measure(s))
+            .fold(0.0, f32::max);
         let em = metrics.designUnitsPerEm.max(1) as f32;
         let line_height = (metrics.ascent + metrics.descent) as f32 / em * size;
 
@@ -180,6 +236,8 @@ impl Renderer {
             line_height: line_height.ceil(),
             arrow_width,
             value_width,
+            stat_label_width,
+            stat_value_width,
             pad: (4 * dpi / 96) as f32,
         })
     }
@@ -204,8 +262,16 @@ pub struct Widget {
     renderer: Renderer,
     fonts: Option<Fonts>,
     placement: Option<(i32, i32, i32, i32)>,
-    drawn: Option<(String, String, (u8, u8, u8))>,
+    /// The taskbar is vertical (Windows 10 docked left/right).
+    vertical: bool,
+    drawn: Option<(Vec<Column>, (u8, u8, u8))>,
     shown: bool,
+}
+
+/// Height of all columns stacked on top of each other.
+fn stacked_height(fonts: &Fonts, columns: &[Column]) -> f32 {
+    let lines: usize = columns.iter().map(|c| c.lines().len()).sum();
+    fonts.line_height * lines as f32 + fonts.gap() * columns.len().saturating_sub(1) as f32
 }
 
 pub fn find_taskbar() -> HWND {
@@ -289,6 +355,7 @@ impl Widget {
                 renderer,
                 fonts: None,
                 placement: None,
+                vertical: false,
                 drawn: None,
                 shown: false,
             })
@@ -297,7 +364,7 @@ impl Widget {
 
     /// Positions and redraws the widget. Returns `false` if the widget lost
     /// its taskbar (e.g. Explorer restarted) and must be recreated.
-    pub fn update(&mut self, config: &Config, up: &str, down: &str, color: (u8, u8, u8)) -> bool {
+    pub fn update(&mut self, config: &Config, columns: &[Column], color: (u8, u8, u8)) -> bool {
         unsafe {
             if IsWindow(self.hwnd) == 0 {
                 return false;
@@ -316,7 +383,7 @@ impl Widget {
                 dpi => dpi,
             };
             self.ensure_fonts(config, dpi);
-            let Some((x, y, w, h)) = self.place(taskbar, config, dpi) else {
+            let Some((x, y, w, h)) = self.place(taskbar, config, columns, dpi) else {
                 return true;
             };
 
@@ -349,9 +416,9 @@ impl Widget {
                 );
             }
 
-            let wanted = (up.to_string(), down.to_string(), color);
+            let wanted = (columns.to_vec(), color);
             if self.drawn.as_ref() != Some(&wanted) && !self.bitmap.is_null() {
-                match self.draw(up, down, color) {
+                match self.draw(columns, color) {
                     Ok(()) => self.drawn = Some(wanted),
                     Err(e) => crate::debug!("draw failed: {e}"),
                 }
@@ -366,10 +433,16 @@ impl Widget {
     }
 
     /// Target rectangle, in the coordinates `SetWindowPos` expects.
-    fn place(&self, taskbar: HWND, config: &Config, dpi: u32) -> Option<(i32, i32, i32, i32)> {
+    fn place(
+        &mut self,
+        taskbar: HWND,
+        config: &Config,
+        columns: &[Column],
+        dpi: u32,
+    ) -> Option<(i32, i32, i32, i32)> {
         let fonts = self.fonts.as_ref()?;
-        let content_w = (fonts.pad * 2.0 + fonts.arrow_width + fonts.value_width).ceil() as i32;
-        let content_h = (fonts.line_height * 2.0).ceil() as i32;
+        let content_w = (fonts.pad * 2.0 + fonts.row_width(columns)).ceil() as i32;
+        let content_h = stacked_height(fonts, columns).ceil() as i32;
         let bar = window_rect(taskbar)?;
         let notify_class = wide("TrayNotifyWnd");
         let notify = window_rect(unsafe {
@@ -378,7 +451,8 @@ impl Widget {
         .filter(|r| r.right > r.left && r.bottom > r.top);
         let gap = (4 * dpi / 96) as i32;
 
-        let (x, y, w, h) = if bar.right - bar.left >= bar.bottom - bar.top {
+        let vertical = bar.right - bar.left < bar.bottom - bar.top;
+        let (x, y, w, h) = if !vertical {
             let x = match notify {
                 _ if config.align_left() => bar.left + gap,
                 Some(n) => n.left - content_w - gap,
@@ -400,6 +474,10 @@ impl Widget {
             };
             (bar.left, y, bar.right - bar.left, h)
         };
+        if self.vertical != vertical {
+            self.vertical = vertical;
+            self.drawn = None;
+        }
 
         if !self.embedded {
             return Some((x, y, w, h));
@@ -450,7 +528,7 @@ impl Widget {
         }
     }
 
-    fn draw(&mut self, up: &str, down: &str, (r, g, b): (u8, u8, u8)) -> windows::core::Result<()> {
+    fn draw(&mut self, columns: &[Column], (r, g, b): (u8, u8, u8)) -> windows::core::Result<()> {
         let Some(fonts) = &self.fonts else {
             return Ok(());
         };
@@ -481,25 +559,54 @@ impl Widget {
                 },
                 None,
             )?;
-            let top = ((h as f32 - fonts.line_height * 2.0) / 2.0).round();
-            for (i, (arrow, value)) in [(ARROW_UP, up), (ARROW_DOWN, down)].iter().enumerate() {
-                let y = top + fonts.line_height * i as f32;
-                let rect = D2D_RECT_F {
-                    left: fonts.pad,
-                    top: y,
-                    right: w as f32 - fonts.pad,
-                    bottom: y + fonts.line_height,
-                };
-                for (text, format) in [(arrow, &fonts.arrows), (value, &fonts.values)] {
+            let draw_line = |rect: &D2D_RECT_F, label: &str, value: &str| {
+                for (text, format) in [(label, &fonts.arrows), (value, &fonts.values)] {
                     let text: Vec<u16> = text.encode_utf16().collect();
                     target.DrawText(
                         &text,
                         format,
-                        &rect,
+                        rect,
                         &brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+            };
+            let lh = fonts.line_height;
+            if self.vertical {
+                // Narrow (vertical) taskbar: columns stacked, full width.
+                let mut y = ((h as f32 - stacked_height(fonts, columns)) / 2.0).round();
+                for column in columns {
+                    for (label, value) in column.lines() {
+                        let rect = D2D_RECT_F {
+                            left: fonts.pad,
+                            top: y,
+                            right: w as f32 - fonts.pad,
+                            bottom: y + lh,
+                        };
+                        draw_line(&rect, label, value);
+                        y += lh;
+                    }
+                    y += fonts.gap();
+                }
+            } else {
+                // Columns side by side, each centred vertically.
+                let mut x = fonts.pad;
+                for column in columns {
+                    let (label_w, value_w) = fonts.widths(column);
+                    let lines = column.lines();
+                    let mut y = ((h as f32 - lh * lines.len() as f32) / 2.0).round();
+                    for (label, value) in lines {
+                        let rect = D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + label_w + value_w,
+                            bottom: y + lh,
+                        };
+                        draw_line(&rect, label, value);
+                        y += lh;
+                    }
+                    x += label_w + value_w + fonts.gap();
                 }
             }
             target.EndDraw(None, None)?;
