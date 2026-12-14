@@ -51,19 +51,33 @@ Settings are saved to `%APPDATA%\Anemon\config.toml`.
 
 ## CPU temperature
 
-Windows has no API for the real CPU temperature without a kernel driver, and Anemon does not install one. It reads the temperature from:
+Windows has no API for the real CPU temperature: reading the sensors needs a kernel driver. Anemon uses, in order:
 
-[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) while it is running: the CPU package sensor on Intel, Tctl/Tdie on AMD. Anemon reads it from LHM's Remote Web Server on its default port, `http://localhost:8085/data.json`. Older LHM versions and OpenHardwareMonitor are also read over WMI.
+1. **The [PawnIO](https://pawnio.eu) driver, directly** (Intel CPUs). No other program has to run. See below.
+2. **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)** while it is running: the CPU package sensor on Intel, Tctl/Tdie on AMD. Anemon reads it from LHM's Remote Web Server on its default port, `http://localhost:8085/data.json`. Older LHM versions and OpenHardwareMonitor are also read over WMI.
 
 Anemon does not fall back to the ACPI thermal zone: many desktop boards report a fixed value there (often 28 °C), which looks like a reading but is not one.
 
-To set up LibreHardwareMonitor:
+`CPU -` means there is no reading.
 
-1. Install it: `scoop install extras/librehardwaremonitor`. Recent versions read sensors through the [PawnIO](https://pawnio.eu) driver, so install that too (`winget install namazso.PawnIO`), or LHM reports "PawnIO is not installed" and shows no CPU temperature.
+### Directly through PawnIO (Intel)
+
+1. Install PawnIO once: `winget install namazso.PawnIO`. It is a signed driver with no window or tray icon; Windows loads it when needed.
+2. In Anemon's Settings, next to "CPU temperature", click **Set up…** and approve the administrator prompt.
+
+PawnIO only serves administrators, but the taskbar widget runs as you. So Setup registers a Task Scheduler task, "Anemon CPU temperature", that runs `anemon.exe --sensors` elevated: a small helper with no window that reads the processor's thermal sensor (`IA32_PACKAGE_THERM_STATUS`, the same one LHM shows as "CPU Package") and hands the value to the widget. Anemon starts the task when it needs a reading, without a prompt, and the helper exits a few seconds after Anemon does. **Remove…** in Settings deletes the task. If Anemon moves to another folder, Settings shows **Set up…** again.
+
+Note that the task lets `anemon.exe` start elevated without a prompt. With a per-user install (such as Scoop's), a program running as you could replace `anemon.exe` first. Remove the task if that matters to you. Remove it too before uninstalling Anemon: `schtasks /Delete /TN "Anemon CPU temperature" /F` from an administrator prompt.
+
+The PawnIO `IntelMSR` module embedded in Anemon comes from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) (LGPL-2.1, see `assets/pawnio/COPYING`).
+
+### Through LibreHardwareMonitor
+
+For AMD CPUs, or without the direct setup:
+
+1. Install it: `scoop install extras/librehardwaremonitor`. Recent versions read sensors through PawnIO, so install that too (`winget install namazso.PawnIO`), or LHM reports "PawnIO is not installed" and shows no CPU temperature.
 2. Run LHM as administrator.
 3. In its Options menu, turn on "Remote Web Server → Run" (LHM 0.9.6 and later no longer publish sensors over WMI), "Run On Windows Startup", "Start Minimized" and "Minimize To Tray".
-
-`CPU -` means there is no reading: LibreHardwareMonitor is not running, or its web server is off.
 
 ## Build
 
@@ -84,4 +98,4 @@ The release workflow builds the zip and publishes the GitHub release. The Scoop 
 
 ## License
 
-MIT
+MIT. The embedded PawnIO `IntelMSR` module is LGPL-2.1 (`assets/pawnio/COPYING`).

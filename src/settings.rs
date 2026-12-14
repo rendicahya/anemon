@@ -2,6 +2,7 @@
 //! Windows lays it out in dialog units and rescales it per monitor DPI.
 
 use crate::config::{self, Config};
+use crate::direct::{self, Status};
 use crate::net;
 use crate::sys::{self, wide};
 use std::cell::RefCell;
@@ -31,6 +32,11 @@ const ID_AUTOSTART: u16 = 1013;
 const ID_APPLY: u16 = 1014;
 const ID_SHOW_RAM: u16 = 1015;
 const ID_SHOW_CPU: u16 = 1016;
+const ID_CPU_NOTE: u16 = 1017;
+const ID_DIRECT: u16 = 1018;
+/// Posted to the dialog when the elevated setup finished; `wparam` is its
+/// exit code.
+const WM_DIRECT_DONE: u32 = WM_APP + 10;
 const ID_STATIC: u16 = 0xFFFF;
 
 // Static control styles (windows-sys keeps these in SystemServices).
@@ -49,6 +55,7 @@ struct State {
     adapters: Vec<String>,
     /// Values behind the interval drop-down's entries.
     intervals: Vec<u32>,
+    direct: Status,
     on_apply: fn(&Config),
 }
 
@@ -83,6 +90,7 @@ pub fn show(config: &Config, light_taskbar: bool, on_apply: fn(&Config)) {
                 custom_colors: [0x00FF_FFFF; 16],
                 adapters: Vec::new(),
                 intervals: Vec::new(),
+                direct: Status::UnsupportedCpu,
                 on_apply,
             })
         });
@@ -357,15 +365,16 @@ fn template() -> Vec<u32> {
         80,
         10,
     );
+    t.item(Class::Static, "", ID_CPU_NOTE, SS_LEFT, 16, 127, 192, 16);
     t.item(
-        Class::Static,
-        "For an accurate CPU temperature, keep LibreHardwareMonitor running.",
-        ID_STATIC,
-        SS_LEFT,
-        16,
-        129,
-        249,
-        8,
+        Class::Button,
+        "Set up\u{2026}",
+        ID_DIRECT,
+        button,
+        213,
+        127,
+        52,
+        14,
     );
 
     t.item(
@@ -560,6 +569,7 @@ unsafe fn init(hwnd: HWND) {
     }
 
     fill_adapters(hwnd, &config);
+    show_direct_status(hwnd, direct::status(), None);
 
     CheckDlgButton(
         hwnd,
@@ -574,6 +584,65 @@ unsafe fn init(hwnd: HWND) {
     // Filling the controls above sent change notifications; nothing has
     // been changed by the user yet.
     set_dirty(hwnd, false);
+}
+
+/// Describes how the CPU temperature is read, with the button to set up (or
+/// remove) direct readings through PawnIO.
+unsafe fn show_direct_status(hwnd: HWND, status: Status, problem: Option<&str>) {
+    with_state(|s| s.direct = status);
+    let (note, button) = match status {
+        Status::UnsupportedCpu => (
+            "For an accurate CPU temperature, keep LibreHardwareMonitor running.",
+            None,
+        ),
+        Status::NoDriver => (
+            "Install the PawnIO driver to read the CPU temperature directly, or keep LibreHardwareMonitor running.",
+            None,
+        ),
+        Status::Available => (
+            "Read the CPU temperature directly through PawnIO, with no other program. Needs admin approval once.",
+            Some("Set up\u{2026}"),
+        ),
+        Status::Enabled => (
+            "The CPU temperature is read directly through PawnIO.",
+            Some("Remove\u{2026}"),
+        ),
+    };
+    let note = match problem {
+        Some(problem) => format!("{problem} {note}"),
+        None => note.to_string(),
+    };
+    set_text(hwnd, ID_CPU_NOTE, &note);
+    let control = item(hwnd, ID_DIRECT);
+    if let Some(label) = button {
+        set_text(hwnd, ID_DIRECT, label);
+    }
+    EnableWindow(control, 1);
+    ShowWindow(control, if button.is_some() { SW_SHOW } else { SW_HIDE });
+}
+
+/// Registers or removes the elevated helper task, which asks for approval.
+/// Runs on another thread so the dialog stays responsive meanwhile.
+unsafe fn toggle_direct(hwnd: HWND) {
+    let Some(status) = with_state(|s| s.direct) else {
+        return;
+    };
+    let arg = match status {
+        Status::Available => direct::INSTALL_ARG,
+        Status::Enabled => direct::REMOVE_ARG,
+        _ => return,
+    };
+    EnableWindow(item(hwnd, ID_DIRECT), 0);
+    set_text(
+        hwnd,
+        ID_CPU_NOTE,
+        "Waiting for administrator approval\u{2026}",
+    );
+    let target = hwnd as isize;
+    std::thread::spawn(move || {
+        let code = direct::run_elevated(arg);
+        PostMessageW(target as HWND, WM_DIRECT_DONE, code as usize, 0);
+    });
 }
 
 /// Enables Apply when there are unapplied changes. Disabling it while it has
@@ -849,6 +918,7 @@ unsafe extern "system" fn dialog_proc(
                     DestroyWindow(hwnd);
                 }
                 ID_APPLY => apply(hwnd),
+                ID_DIRECT => toggle_direct(hwnd),
                 ID_FONT => choose_font(hwnd),
                 ID_COLOR => choose_color(hwnd),
                 ID_AUTO_COLOR => {
@@ -862,6 +932,13 @@ unsafe extern "system" fn dialog_proc(
                 }
                 _ => return 0,
             }
+            1
+        }
+        WM_DIRECT_DONE => {
+            let code = wparam as u32;
+            crate::sensors::recheck_direct();
+            let problem = (code != 0).then(|| direct::describe_exit_code(code));
+            show_direct_status(hwnd, direct::status(), problem);
             1
         }
         WM_CLOSE => {

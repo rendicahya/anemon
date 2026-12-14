@@ -6,8 +6,10 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod direct;
 mod format;
 mod net;
+mod pawnio;
 mod sensors;
 mod settings;
 mod sys;
@@ -29,7 +31,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const HOST_CLASS: &str = "AnemonHost";
+pub const HOST_CLASS: &str = "AnemonHost";
 /// Resource ID of the icon embedded by `build.rs` (`assets/anemon.rc`).
 pub const APP_ICON_ID: u16 = 1;
 const TIMER_ID: usize = 1;
@@ -282,6 +284,12 @@ fn register_class(instance: *mut c_void, name: &[u16], style: u32, proc_: WNDPRO
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some(direct::HELPER_ARG) => return direct::run_helper(),
+        Some(direct::INSTALL_ARG) => std::process::exit(direct::install_task() as i32),
+        Some(direct::REMOVE_ARG) => std::process::exit(direct::remove_task() as i32),
+        _ => {}
+    }
     unsafe {
         let mutex_name = wide("Local\\Anemon.NetworkMonitor");
         let mutex = CreateMutexW(null(), 1, mutex_name.as_ptr());

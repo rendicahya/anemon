@@ -4,11 +4,13 @@
 //! sensors needs a kernel driver. So the temperature comes, in order of
 //! preference, from:
 //!
-//! 1. LibreHardwareMonitor's Remote Web Server (`data.json` on port 8085).
+//! 1. The PawnIO driver, read by Anemon's own elevated helper (`direct.rs`),
+//!    once it is set up in Settings. Intel CPUs only.
+//! 2. LibreHardwareMonitor's Remote Web Server (`data.json` on port 8085).
 //!    LHM 0.9.6 and later no longer publish their sensors over WMI.
-//! 2. LibreHardwareMonitor (older versions) or OpenHardwareMonitor over WMI.
+//! 3. LibreHardwareMonitor (older versions) or OpenHardwareMonitor over WMI.
 //!
-//! Without either there is no reading. The ACPI thermal zone is not used:
+//! Without any of them there is no reading. The ACPI thermal zone is not used:
 //! many desktop boards report a fixed value there (often 28 °C), which looks
 //! like a real reading but is not.
 //!
@@ -49,12 +51,15 @@ const NO_READING: i32 = i32::MIN;
 
 struct Shared {
     enabled: AtomicBool,
+    /// Direct readings were just set up or turned off.
+    recheck_direct: AtomicBool,
     /// Latest CPU temperature in tenths of a degree Celsius.
     tenths: AtomicI32,
 }
 
 static SHARED: Shared = Shared {
     enabled: AtomicBool::new(false),
+    recheck_direct: AtomicBool::new(false),
     tenths: AtomicI32::new(NO_READING),
 };
 static WORKER: OnceLock<Thread> = OnceLock::new();
@@ -74,6 +79,14 @@ pub fn set_temperature_enabled(enabled: bool) {
             .unwrap_or_else(|_| thread::current())
     });
     worker.unpark();
+}
+
+/// Look again for the direct-reading helper task, and read soon.
+pub fn recheck_direct() {
+    SHARED.recheck_direct.store(true, Ordering::Relaxed);
+    if let Some(worker) = WORKER.get() {
+        worker.unpark();
+    }
 }
 
 /// The latest CPU temperature in °C, if there is one.
@@ -104,6 +117,7 @@ fn worker() {
 
 #[derive(Default)]
 struct Reader {
+    direct: crate::direct::Client,
     locator: Option<IWbemLocator>,
     monitor: Option<IWbemServices>,
     logged: Option<&'static str>,
@@ -113,6 +127,13 @@ const MONITOR_NAMESPACES: [&str; 2] = [r"root\LibreHardwareMonitor", r"root\Open
 
 impl Reader {
     fn read(&mut self) -> Option<f32> {
+        if SHARED.recheck_direct.swap(false, Ordering::Relaxed) {
+            self.direct.recheck();
+        }
+        if let Some(c) = self.direct.read() {
+            self.log_source("PawnIO (Anemon helper)");
+            return Some(c);
+        }
         if let Some(c) = web_server_cpu_temperature() {
             self.log_source("LibreHardwareMonitor web server");
             return Some(c);

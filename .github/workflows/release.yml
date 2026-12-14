@@ -34,6 +34,7 @@ jobs:
           $zip = "anemon-$env:VERSION-x86_64-pc-windows-msvc.zip"
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/anemon.exe, README.md, LICENSE dist/
+          Copy-Item assets/pawnio/COPYING dist/PawnIO-Modules-COPYING.txt
           Compress-Archive -Path dist/* -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "$zip.sha256" -Value "$hash  $zip" -NoNewline
