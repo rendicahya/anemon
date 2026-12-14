@@ -71,6 +71,8 @@ pub fn set_temperature_enabled(enabled: bool) {
         SHARED.tenths.store(NO_READING, Ordering::Relaxed);
         return;
     }
+    // Start the helper right away, not only after its retry delay.
+    SHARED.recheck_direct.store(true, Ordering::Relaxed);
     let worker = WORKER.get_or_init(|| {
         thread::Builder::new()
             .name("anemon-sensors".into())

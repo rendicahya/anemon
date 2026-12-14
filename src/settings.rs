@@ -56,6 +56,9 @@ struct State {
     /// Values behind the interval drop-down's entries.
     intervals: Vec<u32>,
     direct: Status,
+    /// Direct readings were already offered (with an admin prompt) while this
+    /// window is open: do not ask again on every Apply.
+    offered: bool,
     on_apply: fn(&Config),
 }
 
@@ -91,6 +94,7 @@ pub fn show(config: &Config, light_taskbar: bool, on_apply: fn(&Config)) {
                 adapters: Vec::new(),
                 intervals: Vec::new(),
                 direct: Status::UnsupportedCpu,
+                offered: false,
                 on_apply,
             })
         });
@@ -600,8 +604,8 @@ unsafe fn show_direct_status(hwnd: HWND, status: Status, problem: Option<&str>) 
             None,
         ),
         Status::Available => (
-            "Read the CPU temperature directly through PawnIO, with no other program. Needs admin approval once.",
-            Some("Set up\u{2026}"),
+            "With CPU temperature on, Apply or OK sets up direct readings through PawnIO (asks for admin approval once).",
+            None,
         ),
         Status::Enabled => (
             "The CPU temperature is read directly through PawnIO.",
@@ -622,7 +626,8 @@ unsafe fn show_direct_status(hwnd: HWND, status: Status, problem: Option<&str>) 
 }
 
 /// Registers or removes the elevated helper task, which asks for approval.
-/// Runs on another thread so the dialog stays responsive meanwhile.
+/// Runs on another thread so the dialog stays responsive meanwhile (and so it
+/// still finishes when OK closed the window).
 unsafe fn toggle_direct(hwnd: HWND) {
     let Some(status) = with_state(|s| s.direct) else {
         return;
@@ -632,6 +637,7 @@ unsafe fn toggle_direct(hwnd: HWND) {
         Status::Enabled => direct::REMOVE_ARG,
         _ => return,
     };
+    with_state(|s| s.offered = true);
     EnableWindow(item(hwnd, ID_DIRECT), 0);
     set_text(
         hwnd,
@@ -641,6 +647,7 @@ unsafe fn toggle_direct(hwnd: HWND) {
     let target = hwnd as isize;
     std::thread::spawn(move || {
         let code = direct::run_elevated(arg);
+        crate::sensors::recheck_direct();
         PostMessageW(target as HWND, WM_DIRECT_DONE, code as usize, 0);
     });
 }
@@ -798,6 +805,13 @@ unsafe fn apply(hwnd: HWND) {
         on_apply(&config);
     }
     set_dirty(hwnd, false);
+
+    // The admin prompt only comes when the CPU temperature is wanted, and
+    // direct readings are possible but not set up yet.
+    let offer = with_state(|s| s.direct == Status::Available && !s.offered).unwrap_or(false);
+    if config.show_cpu_temp && offer {
+        toggle_direct(hwnd);
+    }
 }
 
 unsafe fn choose_font(hwnd: HWND) {
@@ -936,7 +950,6 @@ unsafe extern "system" fn dialog_proc(
         }
         WM_DIRECT_DONE => {
             let code = wparam as u32;
-            crate::sensors::recheck_direct();
             let problem = (code != 0).then(|| direct::describe_exit_code(code));
             show_direct_status(hwnd, direct::status(), problem);
             1

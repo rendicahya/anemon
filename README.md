@@ -63,9 +63,11 @@ Anemon does not fall back to the ACPI thermal zone: many desktop boards report a
 ### Directly through PawnIO (Intel)
 
 1. Install PawnIO once: `winget install namazso.PawnIO`. It is a signed driver with no window or tray icon; Windows loads it when needed.
-2. In Anemon's Settings, next to "CPU temperature", click **Set up…** and approve the administrator prompt.
+2. In Anemon's Settings, check "CPU temperature", click **Apply** or **OK**, and approve the administrator prompt. Nothing asks for admin rights while the CPU temperature is unchecked.
 
-PawnIO only serves administrators, but the taskbar widget runs as you. So Setup registers a Task Scheduler task, "Anemon CPU temperature", that runs `anemon.exe --sensors` elevated: a small helper with no window that reads the processor's thermal sensor (`IA32_PACKAGE_THERM_STATUS`, the same one LHM shows as "CPU Package") and hands the value to the widget. Anemon starts the task when it needs a reading, without a prompt, and the helper exits a few seconds after Anemon does. **Remove…** in Settings deletes the task. If Anemon moves to another folder, Settings shows **Set up…** again.
+PawnIO only serves administrators, but the taskbar widget runs as you. So Setup registers a Task Scheduler task, "Anemon CPU temperature", that runs `anemon.exe --sensors` elevated: a small helper with no window that reads the processor's thermal sensor (`IA32_PACKAGE_THERM_STATUS`, the same one LHM shows as "CPU Package") and hands the value to the widget. Anemon starts the task when it needs a reading, without a prompt, and the helper exits a few seconds after Anemon does, or after the CPU temperature is unchecked. **Remove…** in Settings deletes the task. If Anemon moves to another folder, the next Apply sets it up again.
+
+Without PawnIO (or on AMD), nothing asks for admin rights: Anemon reads LibreHardwareMonitor if it runs, else shows `CPU -`.
 
 Note that the task lets `anemon.exe` start elevated without a prompt. With a per-user install (such as Scoop's), a program running as you could replace `anemon.exe` first. Remove the task if that matters to you. Remove it too before uninstalling Anemon: `schtasks /Delete /TN "Anemon CPU temperature" /F` from an administrator prompt.
 

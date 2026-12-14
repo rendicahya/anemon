@@ -8,7 +8,8 @@
 //! prompt.
 //!
 //! The helper publishes the temperature in a small shared memory block, and
-//! exits shortly after the widget does.
+//! exits shortly after the widget does, or when the CPU temperature is turned
+//! off. Nothing asks for admin rights while the CPU temperature is off.
 
 use crate::sys::wide;
 use std::os::windows::process::CommandExt;
@@ -385,7 +386,13 @@ pub fn run_helper() {
             .store(unsafe { GetTickCount64() }, Ordering::Release);
         // Allow for the widget being rebuilt (e.g. Explorer restarting).
         missed = if widget_running() { 0 } else { missed + 1 };
+        // The user turned the CPU temperature off.
+        if !crate::config::load().show_cpu_temp {
+            missed = 3;
+        }
         if missed >= 3 {
+            // Tell a reader that still has the block open that it is stale.
+            block.updated.store(0, Ordering::Release);
             return;
         }
         std::thread::sleep(READ_EVERY);
@@ -442,6 +449,7 @@ impl Client {
         self.no_task_until = None;
         self.started = None;
         self.possible = None;
+        self.view = None;
     }
 
     fn start_helper(&mut self, now: u64) {
