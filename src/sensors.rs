@@ -4,14 +4,18 @@
 //! sensors needs a kernel driver. So the temperature comes, in order of
 //! preference, from:
 //!
-//! 1. LibreHardwareMonitor (or OpenHardwareMonitor) when it is running: it
-//!    publishes its sensors over WMI.
-//! 2. The ACPI thermal zone. Accurate on many laptops, but some desktop
+//! 1. LibreHardwareMonitor's Remote Web Server (`data.json` on port 8085).
+//!    LHM 0.9.6 and later no longer publish their sensors over WMI.
+//! 2. LibreHardwareMonitor (older versions) or OpenHardwareMonitor over WMI.
+//! 3. The ACPI thermal zone. Accurate on many laptops, but some desktop
 //!    boards report a fixed value there.
 //!
-//! WMI queries can take tens of milliseconds, so the temperature is read on a
+//! These reads can take tens of milliseconds, so the temperature is read on a
 //! background thread and the UI thread only reads the latest value.
 
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, Thread};
@@ -110,8 +114,12 @@ const MONITOR_NAMESPACES: [&str; 2] = [r"root\LibreHardwareMonitor", r"root\Open
 
 impl Reader {
     fn read(&mut self) -> Option<f32> {
+        if let Some(c) = web_server_cpu_temperature() {
+            self.log_source("LibreHardwareMonitor web server");
+            return Some(c);
+        }
         if let Some(c) = self.read_monitor() {
-            self.log_source("hardware monitor");
+            self.log_source("hardware monitor (WMI)");
             return Some(c);
         }
         if let Some(c) = self.read_thermal_zone() {
@@ -218,6 +226,118 @@ fn plausible(celsius: f64) -> bool {
     (1.0..150.0).contains(&celsius)
 }
 
+/// LibreHardwareMonitor's default Remote Web Server port.
+const WEB_SERVER_PORT: u16 = 8085;
+const WEB_SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The CPU temperature from LibreHardwareMonitor's Remote Web Server, if it
+/// is running.
+fn web_server_cpu_temperature() -> Option<f32> {
+    let body = http_get(WEB_SERVER_PORT, "/data.json")?;
+    let tree: Value = serde_json::from_slice(&body).ok()?;
+    let mut sensors = Vec::new();
+    collect_cpu_temperatures(&tree, false, &mut sensors);
+    pick_cpu_sensor(&sensors).map(|c| c as f32)
+}
+
+/// A minimal HTTP GET to localhost. Returns the body of a 200 response.
+fn http_get(port: u16, path: &str) -> Option<Vec<u8>> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, WEB_SERVER_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(WEB_SERVER_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(WEB_SERVER_TIMEOUT)).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = Vec::new();
+    // A read timeout after the whole body arrived still leaves a usable body.
+    let _ = stream.read_to_end(&mut response);
+    http_body(&response)
+}
+
+/// The body of a raw HTTP 200 response, de-chunked if needed.
+fn http_body(response: &[u8]) -> Option<Vec<u8>> {
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&response[..split])
+        .ok()?
+        .to_ascii_lowercase();
+    let body = &response[split + 4..];
+    let status = head.lines().next()?;
+    if status.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    let chunked = head
+        .lines()
+        .any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
+    if !chunked {
+        return Some(body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// Walks LHM's sensor tree, collecting `(name, °C)` for the CPU temperature
+/// sensors. `in_cpu` says whether an ancestor is a CPU node (older LHM
+/// versions give no `SensorId`, only the hardware icon).
+fn collect_cpu_temperatures(node: &Value, in_cpu: bool, out: &mut Vec<(String, f64)>) {
+    let text = |key: &str| node.get(key).and_then(Value::as_str).unwrap_or_default();
+    let in_cpu = in_cpu || text("ImageURL").ends_with("/cpu.png");
+    let sensor_id = text("SensorId");
+    let is_cpu_sensor = if sensor_id.is_empty() {
+        in_cpu
+    } else {
+        sensor_id.starts_with("/intelcpu/") || sensor_id.starts_with("/amdcpu/")
+    };
+    let is_temperature = match text("Type") {
+        "" => sensor_id.contains("/temperature/") || text("Value").trim_end().ends_with("°C"),
+        kind => kind == "Temperature",
+    };
+    if is_cpu_sensor && is_temperature && is_cpu_temperature_name(text("Text")) {
+        let value = [text("RawValue"), text("Value")]
+            .into_iter()
+            .find_map(parse_celsius);
+        if let Some(c) = value.filter(|c| plausible(*c)) {
+            out.push((text("Text").to_string(), c));
+        }
+    }
+    if let Some(children) = node.get("Children").and_then(Value::as_array) {
+        for child in children {
+            collect_cpu_temperatures(child, in_cpu, out);
+        }
+    }
+}
+
+/// Leaves out sensors that are temperatures in name only ("Distance to TjMax"
+/// is the headroom, not the temperature).
+fn is_cpu_temperature_name(name: &str) -> bool {
+    !name.to_ascii_lowercase().contains("distance")
+}
+
+/// Parses LHM's formatted value, e.g. "52.0 °C" or "52,0 °C" (it uses the
+/// user's locale).
+fn parse_celsius(value: &str) -> Option<f64> {
+    let number: String = value
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-'))
+        .map(|c| if c == ',' { '.' } else { c })
+        .collect();
+    number.parse().ok()
+}
+
 /// The CPU temperature from a hardware monitor's `Sensor` class.
 /// `Err` means the monitor is not running.
 fn monitor_cpu_temperature(services: &IWbemServices) -> windows::core::Result<Option<f32>> {
@@ -234,6 +354,7 @@ fn monitor_cpu_temperature(services: &IWbemServices) -> windows::core::Result<Op
             parent.contains("cpu")
         })
         .filter_map(|row| Some((string(row, "Name")?, number(row, "Value")?)))
+        .filter(|(name, _)| is_cpu_temperature_name(name))
         .filter(|(_, c)| plausible(*c))
         .collect();
     Ok(pick_cpu_sensor(&sensors).map(|c| c as f32))
@@ -336,6 +457,70 @@ mod tests {
         let list = sensors(&[("CPU Core #1", 48.0), ("CPU Core #2", 52.0)]);
         assert_eq!(pick_cpu_sensor(&list), Some(52.0));
         assert_eq!(pick_cpu_sensor(&[]), None);
+    }
+
+    #[test]
+    fn parses_localized_values() {
+        assert_eq!(parse_celsius("52.0 °C"), Some(52.0));
+        assert_eq!(parse_celsius("49,5 °C"), Some(49.5));
+        assert_eq!(parse_celsius(" 61 °C"), Some(61.0));
+        assert_eq!(parse_celsius("-"), None);
+        assert_eq!(parse_celsius(""), None);
+    }
+
+    #[test]
+    fn reads_http_bodies() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";
+        assert_eq!(http_body(plain).as_deref(), Some(&b"{\"a\":1}"[..]));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(http_body(chunked).as_deref(), Some(&b"{\"a\":1}"[..]));
+        assert_eq!(http_body(b"HTTP/1.1 401 Unauthorized\r\n\r\n"), None);
+        assert_eq!(http_body(b"garbage"), None);
+    }
+
+    /// Trimmed from a real LibreHardwareMonitor 0.9.6 `data.json`.
+    const LHM_DATA: &str = r#"{"id":0,"Text":"Sensor","Children":[{"id":1,"Text":"PC","ImageURL":"images_icon/computer.png","Children":[
+        {"id":2,"Text":"MSI B560M","ImageURL":"images_icon/mainboard.png","HardwareId":"/motherboard","Children":[
+            {"id":3,"Text":"Nuvoton NCT6687D","ImageURL":"images_icon/chip.png","Children":[
+                {"id":4,"Text":"Temperatures","ImageURL":"images_icon/temperature.png","Children":[
+                    {"id":5,"Text":"CPU","Value":"49,0 °C","SensorId":"/lpc/nct6687d/0/temperature/0","Type":"Temperature","RawValue":"49,0 °C","Children":[]}]}]}]},
+        {"id":6,"Text":"Intel Core i9-10900F","ImageURL":"images_icon/cpu.png","HardwareId":"/intelcpu/0","Children":[
+            {"id":7,"Text":"Temperatures","ImageURL":"images_icon/temperature.png","Children":[
+                {"id":8,"Text":"Core Max","Value":"51,0 °C","SensorId":"/intelcpu/0/temperature/0","Type":"Temperature","RawValue":"51,0 °C","Children":[]},
+                {"id":9,"Text":"CPU Core #1","Value":"48,0 °C","SensorId":"/intelcpu/0/temperature/2","Type":"Temperature","RawValue":"48,0 °C","Children":[]},
+                {"id":10,"Text":"CPU Package","Value":"52,0 °C","SensorId":"/intelcpu/0/temperature/12","Type":"Temperature","RawValue":"52,0 °C","Children":[]},
+                {"id":11,"Text":"CPU Core #1 Distance to TjMax","Value":"54,0 °C","SensorId":"/intelcpu/0/temperature/13","Type":"Temperature","RawValue":"54,0 °C","Children":[]}]},
+            {"id":12,"Text":"Load","Children":[
+                {"id":13,"Text":"CPU Total","Value":"12,0 %","SensorId":"/intelcpu/0/load/0","Type":"Load","RawValue":"12,0 %","Children":[]}]}]},
+        {"id":14,"Text":"NVIDIA GeForce RTX 3060","ImageURL":"images_icon/nvidia.png","Children":[
+            {"id":15,"Text":"Temperatures","Children":[
+                {"id":16,"Text":"GPU Core","Value":"57,0 °C","SensorId":"/gpu-nvidia/0/temperature/0","Type":"Temperature","RawValue":"57,0 °C","Children":[]}]}]}]}]}"#;
+
+    fn cpu_sensors(json: &str) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        collect_cpu_temperatures(&serde_json::from_str(json).unwrap(), false, &mut out);
+        out
+    }
+
+    #[test]
+    fn reads_the_cpu_package_from_lhm_json() {
+        let found = cpu_sensors(LHM_DATA);
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        // Only the CPU's own temperatures: not the board's "CPU" sensor, the
+        // GPU, a load sensor or the TjMax headroom.
+        assert_eq!(names, ["Core Max", "CPU Core #1", "CPU Package"]);
+        assert_eq!(pick_cpu_sensor(&found), Some(52.0));
+    }
+
+    #[test]
+    fn reads_lhm_json_without_sensor_ids() {
+        // Older versions give only the hardware icon and the text.
+        let json = r#"{"Text":"Sensor","Children":[{"Text":"AMD Ryzen 7 5800X","ImageURL":"images_icon/cpu.png","Children":[
+            {"Text":"Temperatures","Children":[
+                {"Text":"Core (Tctl/Tdie)","Value":"61.3 °C","Children":[]},
+                {"Text":"CCD1 (Tdie)","Value":"58.0 °C","Children":[]}]}]},
+            {"Text":"GPU","ImageURL":"images_icon/ati.png","Children":[{"Text":"GPU Core","Value":"70.0 °C","Children":[]}]}]}"#;
+        assert_eq!(pick_cpu_sensor(&cpu_sensors(json)), Some(61.3));
     }
 
     #[test]
