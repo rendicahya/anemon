@@ -1,13 +1,13 @@
 # Anemon: A network monitor
 
-Anemon shows your current **download and upload speed right on the Windows taskbar**, along with RAM usage and CPU and GPU temperature, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
+Anemon shows your current **download and upload speed right on the Windows taskbar**, along with RAM and VRAM usage and CPU and GPU temperature, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
 
 ```
 ↑  171 KB/s  RAM  45%
 ↓ 5.51 MB/s  CPU  52°C
 ```
 
-- Also shows the RAM usage, CPU temperature and GPU temperature (each can be turned on or off in Settings; the GPU temperature is off by default).
+- Also shows the RAM usage, VRAM usage, CPU temperature and GPU temperature (each can be turned on or off in Settings; VRAM and GPU temperature are off by default).
 - Refreshes every second by default (configurable).
 - Units switch automatically: B/s → KB/s → MB/s → GB/s (bytes, 1 KB = 1024 bytes by default).
 - Embedded in the taskbar next to the system tray, so it follows auto-hide and fullscreen apps.
@@ -44,14 +44,16 @@ Open the Settings window by double-clicking the speeds, choosing **Settings…**
 - Units: 1 KB = 1024 bytes or 1000 bytes
 - Position: next to the system tray or at the left edge, plus a pixel shift
 - Which network adapters are counted (default: all physical adapters)
-- Whether the RAM usage, CPU temperature and GPU temperature are shown
+- Whether the RAM usage, VRAM usage, CPU temperature and GPU temperature are shown
 - Start with Windows
 
 Settings are saved to `%APPDATA%\Anemon\config.toml`.
 
-## GPU temperature
+## GPU temperature and VRAM
 
 The GPU temperature comes from Windows itself (the graphics kernel, D3DKMT), the same source as Task Manager's "GPU temperature": no admin rights, driver or other app needed. If Task Manager shows a GPU temperature, so does Anemon; with several GPUs, it shows the hottest. Integrated GPUs usually report none, which shows as "GPU -".
+
+VRAM is the dedicated GPU memory in use, as a percentage of the GPU's own memory, the same figure as Task Manager's "Dedicated GPU memory" (from the "GPU Adapter Memory" performance counter). With several GPUs, it shows the fullest one. GPUs without their own memory, such as most integrated ones, are skipped.
 
 ## CPU temperature
 

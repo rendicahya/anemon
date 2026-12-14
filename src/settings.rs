@@ -35,6 +35,7 @@ const ID_SHOW_CPU: u16 = 1016;
 const ID_CPU_NOTE: u16 = 1017;
 const ID_DIRECT: u16 = 1018;
 const ID_SHOW_GPU: u16 = 1019;
+const ID_SHOW_VRAM: u16 = 1020;
 /// Posted to the dialog when the elevated setup finished; `wparam` is its
 /// exit code.
 const WM_DIRECT_DONE: u32 = WM_APP + 10;
@@ -350,24 +351,16 @@ fn template() -> Vec<u32> {
     );
 
     t.label("Also show:", 16, 115, 70);
-    t.item(
-        Class::Button,
-        "RAM usage",
-        ID_SHOW_RAM,
-        check,
-        90,
-        114,
-        52,
-        10,
-    );
+    t.item(Class::Button, "RAM", ID_SHOW_RAM, check, 90, 114, 32, 10);
+    t.item(Class::Button, "VRAM", ID_SHOW_VRAM, check, 124, 114, 36, 10);
     t.item(
         Class::Button,
         "CPU temp.",
         ID_SHOW_CPU,
         check,
-        146,
+        162,
         114,
-        52,
+        50,
         10,
     );
     t.item(
@@ -375,9 +368,9 @@ fn template() -> Vec<u32> {
         "GPU temp.",
         ID_SHOW_GPU,
         check,
-        202,
+        214,
         114,
-        60,
+        52,
         10,
     );
     t.item(Class::Static, "", ID_CPU_NOTE, SS_LEFT, 16, 127, 192, 16);
@@ -576,6 +569,7 @@ unsafe fn init(hwnd: HWND) {
         (ID_SHOW_RAM, config.show_ram),
         (ID_SHOW_CPU, config.show_cpu_temp),
         (ID_SHOW_GPU, config.show_gpu_temp),
+        (ID_SHOW_VRAM, config.show_vram),
     ] {
         CheckDlgButton(
             hwnd,
@@ -781,6 +775,7 @@ unsafe fn apply(hwnd: HWND) {
     };
     config.show_ram = IsDlgButtonChecked(hwnd, ID_SHOW_RAM as i32) == BST_CHECKED;
     config.show_cpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_CPU as i32) == BST_CHECKED;
+    config.show_vram = IsDlgButtonChecked(hwnd, ID_SHOW_VRAM as i32) == BST_CHECKED;
     let auto = IsDlgButtonChecked(hwnd, ID_AUTO_COLOR as i32) == BST_CHECKED;
     let color = with_state(|s| s.color).unwrap_or((255, 255, 255));
     config.set_custom_color(if auto { None } else { Some(color) });
@@ -935,7 +930,9 @@ unsafe extern "system" fn dialog_proc(
                     set_dirty(hwnd, true)
                 }
                 ID_OFFSET if code == EN_CHANGE => set_dirty(hwnd, true),
-                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU | ID_SHOW_GPU => set_dirty(hwnd, true),
+                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU | ID_SHOW_GPU | ID_SHOW_VRAM => {
+                    set_dirty(hwnd, true)
+                }
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);

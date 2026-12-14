@@ -33,6 +33,8 @@ pub struct Config {
     pub show_cpu_temp: bool,
     /// Show the GPU temperature in °C next to the speeds.
     pub show_gpu_temp: bool,
+    /// Show the dedicated GPU memory (VRAM) usage in percent.
+    pub show_vram: bool,
 }
 
 pub const DEFAULT_FONT: &str = "Segoe UI";
@@ -53,6 +55,7 @@ impl Default for Config {
             show_ram: true,
             show_cpu_temp: true,
             show_gpu_temp: false,
+            show_vram: false,
         }
     }
 }

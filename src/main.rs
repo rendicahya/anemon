@@ -86,6 +86,10 @@ impl App {
             let temperature = format::format_celsius(sensors::cpu_temperature());
             stats.push((widget::LABEL_CPU, temperature));
         }
+        if self.config.show_vram {
+            let vram = gpu::vram_percent().map_or_else(|| "--%".into(), format::format_percent);
+            stats.push((widget::LABEL_VRAM, vram));
+        }
         if self.config.show_gpu_temp {
             let temperature = format::format_celsius(gpu::temperature());
             stats.push((widget::LABEL_GPU, temperature));
