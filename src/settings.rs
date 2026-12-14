@@ -34,6 +34,7 @@ const ID_SHOW_RAM: u16 = 1015;
 const ID_SHOW_CPU: u16 = 1016;
 const ID_CPU_NOTE: u16 = 1017;
 const ID_DIRECT: u16 = 1018;
+const ID_SHOW_GPU: u16 = 1019;
 /// Posted to the dialog when the elevated setup finished; `wparam` is its
 /// exit code.
 const WM_DIRECT_DONE: u32 = WM_APP + 10;
@@ -356,17 +357,27 @@ fn template() -> Vec<u32> {
         check,
         90,
         114,
-        60,
+        52,
         10,
     );
     t.item(
         Class::Button,
-        "CPU temperature",
+        "CPU temp.",
         ID_SHOW_CPU,
         check,
-        155,
+        146,
         114,
-        80,
+        52,
+        10,
+    );
+    t.item(
+        Class::Button,
+        "GPU temp.",
+        ID_SHOW_GPU,
+        check,
+        202,
+        114,
+        60,
         10,
     );
     t.item(Class::Static, "", ID_CPU_NOTE, SS_LEFT, 16, 127, 192, 16);
@@ -564,6 +575,7 @@ unsafe fn init(hwnd: HWND) {
     for (id, on) in [
         (ID_SHOW_RAM, config.show_ram),
         (ID_SHOW_CPU, config.show_cpu_temp),
+        (ID_SHOW_GPU, config.show_gpu_temp),
     ] {
         CheckDlgButton(
             hwnd,
@@ -923,7 +935,7 @@ unsafe extern "system" fn dialog_proc(
                     set_dirty(hwnd, true)
                 }
                 ID_OFFSET if code == EN_CHANGE => set_dirty(hwnd, true),
-                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU => set_dirty(hwnd, true),
+                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU | ID_SHOW_GPU => set_dirty(hwnd, true),
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);

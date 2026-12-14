@@ -1,13 +1,13 @@
 # Anemon: A network monitor
 
-Anemon shows your current **download and upload speed right on the Windows taskbar**, along with RAM usage and CPU temperature, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
+Anemon shows your current **download and upload speed right on the Windows taskbar**, along with RAM usage and CPU and GPU temperature, in the spirit of SoftPerfect NetWorx. It is a tiny native Win32 app written in Rust: a single ~600 KB `.exe`, no runtime, about 2 MB of private memory.
 
 ```
 ↑  171 KB/s  RAM  45%
 ↓ 5.51 MB/s  CPU  52°C
 ```
 
-- Also shows the RAM usage and CPU temperature (each can be hidden in Settings).
+- Also shows the RAM usage, CPU temperature and GPU temperature (each can be turned on or off in Settings; the GPU temperature is off by default).
 - Refreshes every second by default (configurable).
 - Units switch automatically: B/s → KB/s → MB/s → GB/s (bytes, 1 KB = 1024 bytes by default).
 - Embedded in the taskbar next to the system tray, so it follows auto-hide and fullscreen apps.
@@ -44,10 +44,14 @@ Open the Settings window by double-clicking the speeds, choosing **Settings…**
 - Units: 1 KB = 1024 bytes or 1000 bytes
 - Position: next to the system tray or at the left edge, plus a pixel shift
 - Which network adapters are counted (default: all physical adapters)
-- Whether the RAM usage and CPU temperature are shown
+- Whether the RAM usage, CPU temperature and GPU temperature are shown
 - Start with Windows
 
 Settings are saved to `%APPDATA%\Anemon\config.toml`.
+
+## GPU temperature
+
+The GPU temperature comes from Windows itself (the graphics kernel, D3DKMT), the same source as Task Manager's "GPU temperature": no admin rights, driver or other app needed. If Task Manager shows a GPU temperature, so does Anemon; with several GPUs, it shows the hottest. Integrated GPUs usually report none, which shows as "GPU -".
 
 ## CPU temperature
 
@@ -63,7 +67,7 @@ Anemon does not fall back to the ACPI thermal zone: many desktop boards report a
 ### Directly through PawnIO (Intel)
 
 1. Install PawnIO once: `winget install namazso.PawnIO`. It is a signed driver with no window or tray icon; Windows loads it when needed.
-2. In Anemon's Settings, check "CPU temperature", click **Apply** or **OK**, and approve the administrator prompt. Nothing asks for admin rights while the CPU temperature is unchecked.
+2. In Anemon's Settings, check "CPU temp.", click **Apply** or **OK**, and approve the administrator prompt. Nothing asks for admin rights while the CPU temperature is unchecked.
 
 PawnIO only serves administrators, but the taskbar widget runs as you. So Setup registers a Task Scheduler task, "Anemon CPU temperature", that runs `anemon.exe --sensors` elevated: a small helper with no window that reads the processor's thermal sensor (`IA32_PACKAGE_THERM_STATUS`, the same one LHM shows as "CPU Package") and hands the value to the widget. Anemon starts the task when it needs a reading, without a prompt, and the helper exits a few seconds after Anemon does, or after the CPU temperature is unchecked. **Remove…** in Settings deletes the task. If Anemon moves to another folder, the next Apply sets it up again.
 

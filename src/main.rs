@@ -8,6 +8,7 @@
 mod config;
 mod direct;
 mod format;
+mod gpu;
 mod net;
 mod pawnio;
 mod sensors;
@@ -85,8 +86,13 @@ impl App {
             let temperature = format::format_celsius(sensors::cpu_temperature());
             stats.push((widget::LABEL_CPU, temperature));
         }
-        if !stats.is_empty() {
-            columns.push(Column::Stats(stats));
+        if self.config.show_gpu_temp {
+            let temperature = format::format_celsius(gpu::temperature());
+            stats.push((widget::LABEL_GPU, temperature));
+        }
+        // Two lines per column, like the speeds.
+        for lines in stats.chunks(2) {
+            columns.push(Column::Stats(lines.to_vec()));
         }
 
         if self.widget.is_none() {

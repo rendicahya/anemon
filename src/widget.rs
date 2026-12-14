@@ -41,6 +41,7 @@ const ARROW_UP: &str = "\u{2191}";
 const ARROW_DOWN: &str = "\u{2193}";
 pub const LABEL_RAM: &str = "RAM";
 pub const LABEL_CPU: &str = "CPU";
+pub const LABEL_GPU: &str = "GPU";
 
 /// One column of text on the widget. Lines are a left-aligned label and a
 /// right-aligned value; every column has a fixed width so it does not jitter.
@@ -220,8 +221,10 @@ impl Renderer {
             .iter()
             .map(|s| measure(s))
             .fold(0.0, f32::max);
-        let stat_label_width =
-            measure(&format!("{LABEL_RAM} ")).max(measure(&format!("{LABEL_CPU} ")));
+        let stat_label_width = [LABEL_RAM, LABEL_CPU, LABEL_GPU]
+            .iter()
+            .map(|l| measure(&format!("{l} ")))
+            .fold(0.0, f32::max);
         let stat_value_width = widest_stat_samples()
             .iter()
             .map(|s| measure(s))
