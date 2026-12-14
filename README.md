@@ -53,7 +53,7 @@ Settings are saved to `%APPDATA%\Anemon\config.toml`.
 
 Windows has no API for the real CPU temperature without a kernel driver, and Anemon does not install one. It reads the temperature from:
 
-1. [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (or OpenHardwareMonitor) while it is running: the CPU package sensor on Intel, Tctl/Tdie on AMD. Install it with `scoop install extras/librehardwaremonitor`, then in its Options menu turn on "Run On Windows Startup" and "Start Minimized".
+1. [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (or OpenHardwareMonitor) while it is running: the CPU package sensor on Intel, Tctl/Tdie on AMD. Install it with `scoop install extras/librehardwaremonitor`. Recent versions read sensors through the [PawnIO](https://pawnio.eu) driver, so install that too (`winget install namazso.PawnIO`) or LHM reports "PawnIO is not installed" and shows no CPU temperature. Run LHM as administrator once, then in its Options menu turn on "Run On Windows Startup" and "Start Minimized".
 2. Otherwise, the ACPI thermal zone. It is accurate on many laptops, but many desktop boards report a fixed value there (often 28 °C).
 
 `--°C` means neither source gave a reading.
