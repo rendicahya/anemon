@@ -7,8 +7,10 @@
 //! 1. LibreHardwareMonitor's Remote Web Server (`data.json` on port 8085).
 //!    LHM 0.9.6 and later no longer publish their sensors over WMI.
 //! 2. LibreHardwareMonitor (older versions) or OpenHardwareMonitor over WMI.
-//! 3. The ACPI thermal zone. Accurate on many laptops, but some desktop
-//!    boards report a fixed value there.
+//!
+//! Without either there is no reading. The ACPI thermal zone is not used:
+//! many desktop boards report a fixed value there (often 28 °C), which looks
+//! like a real reading but is not.
 //!
 //! These reads can take tens of milliseconds, so the temperature is read on a
 //! background thread and the UI thread only reads the latest value.
@@ -104,9 +106,6 @@ fn worker() {
 struct Reader {
     locator: Option<IWbemLocator>,
     monitor: Option<IWbemServices>,
-    cimv2: Option<IWbemServices>,
-    /// The thermal zone gave nothing: stop asking (it does not come back).
-    no_thermal_zone: bool,
     logged: Option<&'static str>,
 }
 
@@ -120,10 +119,6 @@ impl Reader {
         }
         if let Some(c) = self.read_monitor() {
             self.log_source("hardware monitor (WMI)");
-            return Some(c);
-        }
-        if let Some(c) = self.read_thermal_zone() {
-            self.log_source("ACPI thermal zone");
             return Some(c);
         }
         self.log_source("none");
@@ -192,33 +187,6 @@ impl Reader {
             }
         }
         None
-    }
-
-    fn read_thermal_zone(&mut self) -> Option<f32> {
-        if self.no_thermal_zone {
-            return None;
-        }
-        if self.cimv2.is_none() {
-            self.cimv2 = self.connect(r"root\cimv2");
-        }
-        let rows = query(
-            self.cimv2.as_ref()?,
-            "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation",
-        );
-        let hottest = rows
-            .ok()?
-            .iter()
-            .filter_map(|row| number(row, "HighPrecisionTemperature"))
-            // Tenths of a kelvin.
-            .map(|dk| dk / 10.0 - 273.15)
-            .filter(|c| plausible(*c))
-            .fold(None, |max: Option<f64>, c| {
-                Some(max.map_or(c, |m| m.max(c)))
-            });
-        if hottest.is_none() {
-            self.no_thermal_zone = true;
-        }
-        hottest.map(|c| c as f32)
     }
 }
 
