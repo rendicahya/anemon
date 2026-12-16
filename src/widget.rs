@@ -9,7 +9,7 @@
 //! which gives properly antialiased text with real per-pixel alpha.
 
 use crate::config::{Config, DEFAULT_FONT};
-use crate::format::{widest_samples, WIDEST_CELSIUS, WIDEST_PERCENT};
+use crate::format::{widest_samples, TYPICAL_CELSIUS, TYPICAL_PERCENT};
 use crate::sys::wide;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -74,7 +74,8 @@ struct Fonts {
     line_height: f32,
     arrow_width: f32,
     value_width: f32,
-    /// (label, label width incl. a trailing space, widest value width).
+    /// (label, label width incl. a trailing space, value width: a typical
+    /// two-digit value, or the widest value seen since, see `fit_stats`).
     stat_widths: Vec<(&'static str, f32, f32)>,
     pad: f32,
 }
@@ -189,6 +190,23 @@ impl Renderer {
         }
     }
 
+    /// Width of `text` in `format`, trailing spaces included.
+    fn measure(&self, format: &IDWriteTextFormat, text: &str) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            match self
+                .dwrite
+                .CreateTextLayout(&text, format, 10_000.0, 1_000.0)
+            {
+                Ok(layout) if layout.GetMetrics(&mut m).is_ok() => {
+                    m.widthIncludingTrailingWhitespace
+                }
+                _ => 0.0,
+            }
+        }
+    }
+
     fn create_fonts(&self, config: &Config, dpi: u32) -> windows::core::Result<Fonts> {
         let (family, weight, style, stretch, metrics) = self
             .resolve_font(&config.font_family, config.font_weight, config.italic)
@@ -212,31 +230,17 @@ impl Renderer {
         let arrows = format(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let values = format(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
 
-        let measure = |text: &str| -> f32 {
-            let text: Vec<u16> = text.encode_utf16().collect();
-            unsafe {
-                let mut m = DWRITE_TEXT_METRICS::default();
-                match self
-                    .dwrite
-                    .CreateTextLayout(&text, &arrows, 10_000.0, 1_000.0)
-                {
-                    Ok(layout) if layout.GetMetrics(&mut m).is_ok() => {
-                        m.widthIncludingTrailingWhitespace
-                    }
-                    _ => 0.0,
-                }
-            }
-        };
+        let measure = |text: &str| self.measure(&arrows, text);
         let arrow_width = measure(&format!("{ARROW_UP} ")).max(measure(&format!("{ARROW_DOWN} ")));
         let value_width = widest_samples()
             .iter()
             .map(|s| measure(s))
             .fold(0.0, f32::max);
         let stat_widths = [
-            (LABEL_RAM, WIDEST_PERCENT),
-            (LABEL_VRAM, WIDEST_PERCENT),
-            (LABEL_CPU, WIDEST_CELSIUS),
-            (LABEL_GPU, WIDEST_CELSIUS),
+            (LABEL_RAM, TYPICAL_PERCENT),
+            (LABEL_VRAM, TYPICAL_PERCENT),
+            (LABEL_CPU, TYPICAL_CELSIUS),
+            (LABEL_GPU, TYPICAL_CELSIUS),
         ]
         .iter()
         .map(|&(label, sample)| (label, measure(&format!("{label} ")), measure(sample)))
@@ -442,6 +446,7 @@ impl Widget {
                 dpi => dpi,
             };
             self.ensure_fonts(config, dpi);
+            self.fit_stats(columns);
             let Some((x, y, w, h)) = self.place(taskbar, config, columns, dpi) else {
                 return true;
             };
@@ -488,6 +493,26 @@ impl Widget {
                 self.shown = true;
             }
             true
+        }
+    }
+
+    /// Widens a stat value's slot when a value is wider than reserved
+    /// ("100%", "105°C"). It never shrinks back (until the font changes), so
+    /// the widget does not jitter around 99/100.
+    fn fit_stats(&mut self, columns: &[Column]) {
+        let Some(fonts) = self.fonts.as_mut() else {
+            return;
+        };
+        for column in columns {
+            let Column::Stats(lines) = column else {
+                continue;
+            };
+            for (label, value) in lines {
+                let width = self.renderer.measure(&fonts.arrows, value);
+                if let Some(slot) = fonts.stat_widths.iter_mut().find(|(l, ..)| l == label) {
+                    slot.2 = slot.2.max(width);
+                }
+            }
         }
     }
 

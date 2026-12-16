@@ -64,10 +64,10 @@ pub fn format_celsius(celsius: Option<f32>) -> String {
     }
 }
 
-/// A string at least as wide as any `format_percent` output.
-pub const WIDEST_PERCENT: &str = "100%";
-/// A string at least as wide as any realistic `format_celsius` output.
-pub const WIDEST_CELSIUS: &str = "188\u{B0}C";
+/// Width reserved for a `format_percent` output; "100%" widens the column.
+pub const TYPICAL_PERCENT: &str = "88%";
+/// Width reserved for a `format_celsius` output; "100°C" widens the column.
+pub const TYPICAL_CELSIUS: &str = "88\u{B0}C";
 
 #[cfg(test)]
 mod tests {
