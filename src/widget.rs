@@ -2,7 +2,8 @@
 //!
 //! The window is embedded as a child of the taskbar (`Shell_TrayWnd`), so it
 //! moves, hides and auto-hides together with it. If embedding fails it falls
-//! back to a topmost popup laid over the taskbar.
+//! back to a topmost popup laid over the taskbar. Either way it hides while a
+//! full-screen window covers the taskbar's monitor.
 //!
 //! Text is drawn with Direct2D/DirectWrite into a premultiplied BGRA bitmap,
 //! which gives properly antialiased text with real per-pixel alpha.
@@ -293,6 +294,43 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     (!hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
 }
 
+/// Whether the taskbar is hidden or covered by a full-screen window (a video,
+/// a game, a presentation) on its monitor, so the widget must not show.
+fn taskbar_covered(taskbar: HWND) -> bool {
+    unsafe {
+        if IsWindowVisible(taskbar) == 0 {
+            return true;
+        }
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            return false;
+        }
+        // Explorer's own windows (desktop, Task View, Alt+Tab) and ours
+        // cover the screen without hiding the taskbar.
+        let mut shell_pid = 0;
+        let mut pid = 0;
+        GetWindowThreadProcessId(taskbar, &mut shell_pid);
+        GetWindowThreadProcessId(foreground, &mut pid);
+        if pid == shell_pid || pid == std::process::id() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+        if MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) != monitor {
+            return false;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let Some(rect) = window_rect(foreground) else {
+            return false;
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        let m = info.rcMonitor;
+        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+    }
+}
+
 impl Widget {
     /// Creates the widget window. Returns `None` if there is no taskbar yet.
     pub fn new(instance: *mut c_void) -> Option<Self> {
@@ -380,6 +418,14 @@ impl Widget {
             if self.embedded && GetParent(self.hwnd) != taskbar {
                 crate::debug!("lost taskbar parent");
                 return false;
+            }
+
+            if taskbar_covered(taskbar) {
+                if self.shown {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    self.shown = false;
+                }
+                return true;
             }
 
             let dpi = match GetDpiForWindow(taskbar) {

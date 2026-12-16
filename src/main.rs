@@ -30,6 +30,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_NEW, ABM_REMOVE, ABN_FULLSCREENAPP, APPBARDATA,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const HOST_CLASS: &str = "AnemonHost";
@@ -38,6 +41,8 @@ pub const APP_ICON_ID: u16 = 1;
 const TIMER_ID: usize = 1;
 const WM_SHOW_MENU: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
+/// Appbar notifications from the shell (a full-screen window opened/closed).
+const WM_APPBAR: u32 = WM_APP + 3;
 
 const CMD_AUTOSTART: usize = 1;
 const CMD_SETTINGS: usize = 2;
@@ -145,6 +150,11 @@ unsafe extern "system" fn host_proc(
             with_app(App::tick);
             0
         }
+        WM_APPBAR if wparam == ABN_FULLSCREENAPP as usize => {
+            // Hide (or show) the widget right away, not at the next tick.
+            with_app(App::tick);
+            0
+        }
         WM_SHOW_MENU => {
             show_menu(hwnd);
             0
@@ -163,6 +173,7 @@ unsafe extern "system" fn host_proc(
                 DestroyWindow(dialog);
             }
             with_app(|app| app.widget = None);
+            appbar(hwnd, ABM_REMOVE);
             PostQuitMessage(0);
             0
         }
@@ -171,11 +182,22 @@ unsafe extern "system" fn host_proc(
             if msg != 0 && msg == taskbar_created {
                 // Explorer restarted: rebuild the widget on the new taskbar.
                 with_app(|app| app.widget = None);
+                appbar(hwnd, ABM_NEW);
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     }
+}
+
+/// Registers (`ABM_NEW`) or removes the host as an appbar. It reserves no
+/// screen space; it only makes the shell send `ABN_FULLSCREENAPP`.
+fn appbar(host: HWND, message: u32) {
+    let mut data: APPBARDATA = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+    data.hWnd = host;
+    data.uCallbackMessage = WM_APPBAR;
+    unsafe { SHAppBarMessage(message, &mut data) };
 }
 
 unsafe extern "system" fn widget_proc(
@@ -342,6 +364,7 @@ fn main() {
             return;
         }
         HOST.store(host, Ordering::Relaxed);
+        appbar(host, ABM_NEW);
 
         let config = config::load();
         sensors::set_temperature_enabled(config.show_cpu_temp);
