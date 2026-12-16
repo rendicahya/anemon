@@ -9,7 +9,7 @@
 //! which gives properly antialiased text with real per-pixel alpha.
 
 use crate::config::{Config, DEFAULT_FONT};
-use crate::format::{widest_samples, widest_stat_samples};
+use crate::format::{widest_samples, WIDEST_CELSIUS, WIDEST_PERCENT};
 use crate::sys::wide;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -45,8 +45,9 @@ pub const LABEL_CPU: &str = "CPU";
 pub const LABEL_GPU: &str = "GPU";
 pub const LABEL_VRAM: &str = "VRAM";
 
-/// One column of text on the widget. Lines are a left-aligned label and a
-/// right-aligned value; every column has a fixed width so it does not jitter.
+/// One column of text on the widget. Lines are a label and a value (right-
+/// aligned for speeds, right after the label for stats); every column has a
+/// fixed width so it does not jitter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
     /// Upload and download speed.
@@ -73,17 +74,25 @@ struct Fonts {
     line_height: f32,
     arrow_width: f32,
     value_width: f32,
-    stat_label_width: f32,
-    stat_value_width: f32,
+    /// (label, label width incl. a trailing space, widest value width).
+    stat_widths: Vec<(&'static str, f32, f32)>,
     pad: f32,
 }
 
 impl Fonts {
-    /// (label width, value width) of a column.
+    /// (label width, value width) of a column. A stats column is only as wide
+    /// as its own labels and values need, so "RAM 45%" has no "VRAM"/"°C" gap.
     fn widths(&self, column: &Column) -> (f32, f32) {
         match column {
             Column::Network { .. } => (self.arrow_width, self.value_width),
-            Column::Stats(_) => (self.stat_label_width, self.stat_value_width),
+            Column::Stats(lines) => lines.iter().fold((0.0, 0.0), |(lw, vw), (label, _)| {
+                let (l, v) = self
+                    .stat_widths
+                    .iter()
+                    .find(|(name, ..)| name == label)
+                    .map_or((0.0, 0.0), |&(_, l, v)| (l, v));
+                (f32::max(lw, l), f32::max(vw, v))
+            }),
         }
     }
 
@@ -223,14 +232,15 @@ impl Renderer {
             .iter()
             .map(|s| measure(s))
             .fold(0.0, f32::max);
-        let stat_label_width = [LABEL_RAM, LABEL_CPU, LABEL_GPU, LABEL_VRAM]
-            .iter()
-            .map(|l| measure(&format!("{l} ")))
-            .fold(0.0, f32::max);
-        let stat_value_width = widest_stat_samples()
-            .iter()
-            .map(|s| measure(s))
-            .fold(0.0, f32::max);
+        let stat_widths = [
+            (LABEL_RAM, WIDEST_PERCENT),
+            (LABEL_VRAM, WIDEST_PERCENT),
+            (LABEL_CPU, WIDEST_CELSIUS),
+            (LABEL_GPU, WIDEST_CELSIUS),
+        ]
+        .iter()
+        .map(|&(label, sample)| (label, measure(&format!("{label} ")), measure(sample)))
+        .collect();
         let em = metrics.designUnitsPerEm.max(1) as f32;
         let line_height = (metrics.ascent + metrics.descent) as f32 / em * size;
 
@@ -241,8 +251,7 @@ impl Renderer {
             line_height: line_height.ceil(),
             arrow_width,
             value_width,
-            stat_label_width,
-            stat_value_width,
+            stat_widths,
             pad: (4 * dpi / 96) as f32,
         })
     }
@@ -609,13 +618,24 @@ impl Widget {
                 },
                 None,
             )?;
-            let draw_line = |rect: &D2D_RECT_F, label: &str, value: &str| {
-                for (text, format) in [(label, &fonts.arrows), (value, &fonts.values)] {
+            // Speeds are right-aligned so their digits line up; stats sit
+            // right after their label ("RAM 47%"), the column width stays fixed.
+            let draw_line = |rect: &D2D_RECT_F, column: &Column, label: &str, value: &str| {
+                let value_rect = match column {
+                    Column::Network { .. } => (*rect, &fonts.values),
+                    Column::Stats(_) => {
+                        let mut r = *rect;
+                        r.left += fonts.widths(column).0;
+                        (r, &fonts.arrows)
+                    }
+                };
+                for (text, (rect, format)) in [(label, (*rect, &fonts.arrows)), (value, value_rect)]
+                {
                     let text: Vec<u16> = text.encode_utf16().collect();
                     target.DrawText(
                         &text,
                         format,
-                        rect,
+                        &rect,
                         &brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -634,7 +654,7 @@ impl Widget {
                             right: w as f32 - fonts.pad,
                             bottom: y + lh,
                         };
-                        draw_line(&rect, label, value);
+                        draw_line(&rect, column, label, value);
                         y += lh;
                     }
                     y += fonts.gap();
@@ -653,7 +673,7 @@ impl Widget {
                             right: x + label_w + value_w,
                             bottom: y + lh,
                         };
-                        draw_line(&rect, label, value);
+                        draw_line(&rect, column, label, value);
                         y += lh;
                     }
                     x += label_w + value_w + fonts.gap();

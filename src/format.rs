@@ -64,10 +64,10 @@ pub fn format_celsius(celsius: Option<f32>) -> String {
     }
 }
 
-/// Strings at least as wide as any `format_percent`/`format_celsius` output.
-pub fn widest_stat_samples() -> [&'static str; 2] {
-    ["100%", "188\u{B0}C"]
-}
+/// A string at least as wide as any `format_percent` output.
+pub const WIDEST_PERCENT: &str = "100%";
+/// A string at least as wide as any realistic `format_celsius` output.
+pub const WIDEST_CELSIUS: &str = "188\u{B0}C";
 
 #[cfg(test)]
 mod tests {
