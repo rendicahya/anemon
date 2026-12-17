@@ -235,22 +235,26 @@ mod pdh {
 /// Dedicated VRAM in use, as a percentage, on the fullest GPU (the
 /// "Dedicated GPU memory" figure in Task Manager).
 pub fn vram_percent() -> Option<u32> {
-    type State = Option<(pdh::Counter, Vec<(String, u64)>)>;
+    use std::time::{Duration, Instant};
+    /// Right after boot the GPU driver may not be ready yet: try again later.
+    const RETRY_EVERY: Duration = Duration::from_secs(30);
+    type Ready = (pdh::Counter, Vec<(String, u64)>);
     thread_local! {
-        static STATE: std::cell::OnceCell<State> =
-            const { std::cell::OnceCell::new() };
+        static STATE: std::cell::RefCell<(Option<Ready>, Option<Instant>)> =
+            const { std::cell::RefCell::new((None, None)) };
     }
     STATE.with(|state| {
-        let (counter, adapters) = state
-            .get_or_init(|| {
-                let adapters = adapters_with_vram();
-                if adapters.is_empty() {
-                    return None;
-                }
-                let counter = pdh::Counter::open("\\GPU Adapter Memory(*)\\Dedicated Usage")?;
-                Some((counter, adapters))
-            })
-            .as_ref()?;
+        let mut state = state.try_borrow_mut().ok()?;
+        let (ready, tried) = &mut *state;
+        if ready.is_none() && tried.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+            *tried = Some(Instant::now());
+            let adapters = adapters_with_vram();
+            if !adapters.is_empty() {
+                *ready = pdh::Counter::open("\\GPU Adapter Memory(*)\\Dedicated Usage")
+                    .map(|counter| (counter, adapters));
+            }
+        }
+        let (counter, adapters) = ready.as_ref()?;
         let readings = counter.read();
         adapters
             .iter()

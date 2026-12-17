@@ -327,6 +327,12 @@ fn taskbar_covered(taskbar: HWND) -> bool {
         if pid == shell_pid || pid == std::process::id() {
             return false;
         }
+        // A maximized window with a title bar covers the whole monitor when
+        // the taskbar auto-hides, but the taskbar still pops up over it.
+        let captioned = GetWindowLongW(foreground, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
+        if captioned && IsZoomed(foreground) != 0 {
+            return false;
+        }
         let monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
         if MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) != monitor {
             return false;

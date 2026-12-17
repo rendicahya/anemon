@@ -1,7 +1,7 @@
 //! Anemon: A network monitor.
 //!
 //! Shows the current download and upload speed on the Windows taskbar, and
-//! optionally the RAM usage and CPU temperature.
+//! optionally the RAM and VRAM usage and the CPU and GPU temperature.
 
 #![windows_subsystem = "windows"]
 
@@ -128,9 +128,13 @@ impl App {
     }
 }
 
-/// Called by the Settings window on OK/Apply.
+/// Called by the Settings window on OK/Apply. Redraws right away, so the
+/// change shows without waiting for the next tick.
 fn apply_settings(config: &Config) {
-    with_app(|app| app.apply_config(config.clone()));
+    with_app(|app| {
+        app.apply_config(config.clone());
+        app.tick();
+    });
 }
 
 fn open_settings() {
