@@ -775,6 +775,7 @@ unsafe fn apply(hwnd: HWND) {
     };
     config.show_ram = IsDlgButtonChecked(hwnd, ID_SHOW_RAM as i32) == BST_CHECKED;
     config.show_cpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_CPU as i32) == BST_CHECKED;
+    config.show_gpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_GPU as i32) == BST_CHECKED;
     config.show_vram = IsDlgButtonChecked(hwnd, ID_SHOW_VRAM as i32) == BST_CHECKED;
     let auto = IsDlgButtonChecked(hwnd, ID_AUTO_COLOR as i32) == BST_CHECKED;
     let color = with_state(|s| s.color).unwrap_or((255, 255, 255));
