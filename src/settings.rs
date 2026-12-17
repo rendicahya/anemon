@@ -36,6 +36,10 @@ const ID_CPU_NOTE: u16 = 1017;
 const ID_DIRECT: u16 = 1018;
 const ID_SHOW_GPU: u16 = 1019;
 const ID_SHOW_VRAM: u16 = 1020;
+const ID_HOT_CPU: u16 = 1021;
+const ID_HOT_CPU_SPIN: u16 = 1022;
+const ID_HOT_GPU: u16 = 1023;
+const ID_HOT_GPU_SPIN: u16 = 1024;
 /// Posted to the dialog when the elevated setup finished; `wparam` is its
 /// exit code.
 const WM_DIRECT_DONE: u32 = WM_APP + 10;
@@ -263,7 +267,7 @@ fn template() -> Vec<u32> {
     let check = BS_AUTOCHECKBOX as u32 | tab;
     let combo = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | tab;
 
-    let mut t = Template::new("Anemon Settings", 280, 320);
+    let mut t = Template::new("Anemon Settings", 280, 339);
 
     t.item(
         Class::Button,
@@ -273,7 +277,7 @@ fn template() -> Vec<u32> {
         7,
         4,
         266,
-        142,
+        161,
     );
     t.label("Update every:", 16, 20, 70);
     t.item(Class::ComboBox, "", ID_INTERVAL, combo, 90, 18, 70, 100);
@@ -385,13 +389,35 @@ fn template() -> Vec<u32> {
         14,
     );
 
+    // Temperatures from these limits on are drawn white on red.
+    t.label("Red from:", 16, 149, 70);
+    let number = edit | ES_NUMBER as u32;
+    for (name, x, id, spin_id) in [
+        ("CPU", 90, ID_HOT_CPU, ID_HOT_CPU_SPIN),
+        ("GPU", 172, ID_HOT_GPU, ID_HOT_GPU_SPIN),
+    ] {
+        t.label(name, x, 149, 18);
+        t.item(Class::Edit, "", id, number, x + 18, 147, 40, 13);
+        t.item(
+            Class::Named("msctls_updown32"),
+            "",
+            spin_id,
+            spin,
+            0,
+            0,
+            0,
+            0,
+        );
+        t.label("\u{B0}C", x + 61, 149, 14);
+    }
+
     t.item(
         Class::Button,
         "Network adapters",
         ID_STATIC,
         BS_GROUPBOX as u32,
         7,
-        152,
+        171,
         266,
         126,
     );
@@ -401,7 +427,7 @@ fn template() -> Vec<u32> {
         ID_STATIC,
         SS_LEFT,
         16,
-        165,
+        184,
         249,
         16,
     );
@@ -411,7 +437,7 @@ fn template() -> Vec<u32> {
         ID_ADAPTERS,
         LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | tab,
         16,
-        184,
+        203,
         249,
         86,
     );
@@ -422,7 +448,7 @@ fn template() -> Vec<u32> {
         ID_AUTOSTART,
         check,
         9,
-        286,
+        305,
         120,
         10,
     );
@@ -432,7 +458,7 @@ fn template() -> Vec<u32> {
         IDOK as u16,
         BS_DEFPUSHBUTTON as u32 | tab,
         115,
-        300,
+        319,
         50,
         14,
     );
@@ -442,11 +468,11 @@ fn template() -> Vec<u32> {
         IDCANCEL as u16,
         button,
         169,
-        300,
+        319,
         50,
         14,
     );
-    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 300, 50, 14);
+    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 319, 50, 14);
     t.finish()
 }
 
@@ -534,6 +560,19 @@ unsafe fn init(hwnd: HWND) {
         config::MAX_OFFSET as isize,
     );
     SendMessageW(offset_spin, UDM_SETPOS32, 0, config.offset_x as isize);
+    for (spin, celsius) in [
+        (ID_HOT_CPU_SPIN, config.hot_cpu_celsius),
+        (ID_HOT_GPU_SPIN, config.hot_gpu_celsius),
+    ] {
+        let spin = item(hwnd, spin);
+        SendMessageW(
+            spin,
+            UDM_SETRANGE32,
+            config::MIN_HOT as usize,
+            config::MAX_HOT as isize,
+        );
+        SendMessageW(spin, UDM_SETPOS32, 0, celsius as isize);
+    }
 
     set_text(hwnd, ID_FONT_LABEL, &font_description(&config));
 
@@ -578,6 +617,7 @@ unsafe fn init(hwnd: HWND) {
         );
     }
 
+    enable_hot_limits(hwnd);
     fill_adapters(hwnd, &config);
     show_direct_status(hwnd, direct::status(), None);
 
@@ -750,6 +790,19 @@ unsafe fn fill_adapters(hwnd: HWND, config: &Config) {
     with_state(|s| s.adapters = rows.into_iter().map(|(name, _)| name).collect());
 }
 
+/// A temperature limit is only editable while that temperature is shown.
+unsafe fn enable_hot_limits(hwnd: HWND) {
+    for (check, ids) in [
+        (ID_SHOW_CPU, [ID_HOT_CPU, ID_HOT_CPU_SPIN]),
+        (ID_SHOW_GPU, [ID_HOT_GPU, ID_HOT_GPU_SPIN]),
+    ] {
+        let on = IsDlgButtonChecked(hwnd, check as i32) == BST_CHECKED;
+        for id in ids {
+            EnableWindow(item(hwnd, id), on as i32);
+        }
+    }
+}
+
 unsafe fn apply(hwnd: HWND) {
     let Some(mut config) = with_state(|s| s.config.clone()) else {
         return;
@@ -762,6 +815,15 @@ unsafe fn apply(hwnd: HWND) {
     let offset = GetDlgItemInt(hwnd, ID_OFFSET as i32, &mut ok, 1) as i32;
     if ok != 0 {
         config.offset_x = offset;
+    }
+    for (id, celsius) in [
+        (ID_HOT_CPU, &mut config.hot_cpu_celsius),
+        (ID_HOT_GPU, &mut config.hot_gpu_celsius),
+    ] {
+        let value = GetDlgItemInt(hwnd, id as i32, &mut ok, 0);
+        if ok != 0 {
+            *celsius = value;
+        }
     }
     config.unit_base = if send(hwnd, ID_UNITS, CB_GETCURSEL, 0, 0) == 1 {
         1000
@@ -800,6 +862,12 @@ unsafe fn apply(hwnd: HWND) {
         0,
         config.offset_x as isize,
     );
+    for (spin, celsius) in [
+        (ID_HOT_CPU_SPIN, config.hot_cpu_celsius),
+        (ID_HOT_GPU_SPIN, config.hot_gpu_celsius),
+    ] {
+        SendMessageW(item(hwnd, spin), UDM_SETPOS32, 0, celsius as isize);
+    }
 
     let autostart = IsDlgButtonChecked(hwnd, ID_AUTOSTART as i32) == BST_CHECKED;
     if autostart != sys::autostart_enabled() {
@@ -930,10 +998,12 @@ unsafe extern "system" fn dialog_proc(
                 ID_INTERVAL | ID_UNITS | ID_POSITION if code == CBN_SELCHANGE => {
                     set_dirty(hwnd, true)
                 }
-                ID_OFFSET if code == EN_CHANGE => set_dirty(hwnd, true),
-                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_CPU | ID_SHOW_GPU | ID_SHOW_VRAM => {
+                ID_OFFSET | ID_HOT_CPU | ID_HOT_GPU if code == EN_CHANGE => set_dirty(hwnd, true),
+                ID_SHOW_CPU | ID_SHOW_GPU => {
+                    enable_hot_limits(hwnd);
                     set_dirty(hwnd, true)
                 }
+                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_VRAM => set_dirty(hwnd, true),
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);
