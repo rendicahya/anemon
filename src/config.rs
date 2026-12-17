@@ -35,6 +35,10 @@ pub struct Config {
     pub show_gpu_temp: bool,
     /// Show the dedicated GPU memory (VRAM) usage in percent.
     pub show_vram: bool,
+    /// From this CPU temperature (°C) on, it is shown white on red.
+    pub hot_cpu_celsius: u32,
+    /// From this GPU temperature (°C) on, it is shown white on red.
+    pub hot_gpu_celsius: u32,
 }
 
 pub const DEFAULT_FONT: &str = "Segoe UI";
@@ -56,6 +60,8 @@ impl Default for Config {
             show_cpu_temp: true,
             show_gpu_temp: false,
             show_vram: false,
+            hot_cpu_celsius: 90,
+            hot_gpu_celsius: 85,
         }
     }
 }
@@ -65,6 +71,8 @@ pub const MAX_INTERVAL_MS: u32 = 10_000;
 pub const MIN_FONT_SIZE: f32 = 5.0;
 pub const MAX_FONT_SIZE: f32 = 30.0;
 pub const MAX_OFFSET: i32 = 2000;
+pub const MIN_HOT: u32 = 40;
+pub const MAX_HOT: u32 = 150;
 
 /// Update intervals offered in the menu and the Settings window.
 pub const INTERVAL_CHOICES_MS: [u32; 6] = [100, 250, 500, 1000, 2000, 5000];
@@ -100,6 +108,8 @@ impl Config {
             self.position = "right".into();
         }
         self.offset_x = self.offset_x.clamp(-MAX_OFFSET, MAX_OFFSET);
+        self.hot_cpu_celsius = self.hot_cpu_celsius.clamp(MIN_HOT, MAX_HOT);
+        self.hot_gpu_celsius = self.hot_gpu_celsius.clamp(MIN_HOT, MAX_HOT);
         if self.custom_color().is_none() {
             self.text_color = "auto".into();
         }
@@ -203,6 +213,10 @@ mod tests {
         assert_eq!(config.unit_base, 1024);
         assert_eq!(config.position, "right");
         assert_eq!(config.font_family, DEFAULT_FONT);
+        assert_eq!(config.hot_cpu_celsius, 90);
+        let config = Config::parse("hot_cpu_celsius = 5\nhot_gpu_celsius = 500").unwrap();
+        assert_eq!(config.hot_cpu_celsius, MIN_HOT);
+        assert_eq!(config.hot_gpu_celsius, MAX_HOT);
     }
 
     #[test]

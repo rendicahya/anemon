@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -52,18 +52,35 @@ pub const LABEL_VRAM: &str = "VRAM";
 pub enum Column {
     /// Upload and download speed.
     Network { up: String, down: String },
-    /// RAM usage, CPU temperature: (label, value).
-    Stats(Vec<(&'static str, String)>),
+    /// RAM usage, CPU temperature: (label, value, hot). A hot line (too high
+    /// a temperature) is drawn white on red.
+    Stats(Vec<(&'static str, String, bool)>),
 }
 
 impl Column {
-    fn lines(&self) -> Vec<(&str, &str)> {
+    fn lines(&self) -> Vec<(&str, &str, bool)> {
         match self {
-            Column::Network { up, down } => vec![(ARROW_UP, up), (ARROW_DOWN, down)],
-            Column::Stats(lines) => lines.iter().map(|(l, v)| (*l, v.as_str())).collect(),
+            Column::Network { up, down } => {
+                vec![(ARROW_UP, up, false), (ARROW_DOWN, down, false)]
+            }
+            Column::Stats(lines) => lines.iter().map(|(l, v, h)| (*l, v.as_str(), *h)).collect(),
         }
     }
 }
+
+/// Background and text colour of a hot line.
+const HOT_BACKGROUND: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 0.8,
+    g: 0.1,
+    b: 0.1,
+    a: 1.0,
+};
+const HOT_TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
 
 type FontKey = (String, u32, i32, bool, u32);
 
@@ -86,7 +103,7 @@ impl Fonts {
     fn widths(&self, column: &Column) -> (f32, f32) {
         match column {
             Column::Network { .. } => (self.arrow_width, self.value_width),
-            Column::Stats(lines) => lines.iter().fold((0.0, 0.0), |(lw, vw), (label, _)| {
+            Column::Stats(lines) => lines.iter().fold((0.0, 0.0), |(lw, vw), (label, ..)| {
                 let (l, v) = self
                     .stat_widths
                     .iter()
@@ -513,7 +530,7 @@ impl Widget {
             let Column::Stats(lines) = column else {
                 continue;
             };
-            for (label, value) in lines {
+            for (label, value, _) in lines {
                 let width = self.renderer.measure(&fonts.arrows, value);
                 if let Some(slot) = fonts.stat_widths.iter_mut().find(|(l, ..)| l == label) {
                     slot.2 = slot.2.max(width);
@@ -649,9 +666,33 @@ impl Widget {
                 },
                 None,
             )?;
+            let hot_background = target.CreateSolidColorBrush(&HOT_BACKGROUND, None)?;
+            let hot_text = target.CreateSolidColorBrush(&HOT_TEXT, None)?;
             // Speeds are right-aligned so their digits line up; stats sit
             // right after their label ("RAM 47%"), the column width stays fixed.
-            let draw_line = |rect: &D2D_RECT_F, column: &Column, label: &str, value: &str| {
+            let draw_line = |rect: &D2D_RECT_F,
+                             column: &Column,
+                             (label, value, hot): (&str, &str, bool)| {
+                let brush = if hot {
+                    // Half the padding on each side: columns are two apart.
+                    let margin = fonts.pad / 2.0;
+                    let radius = (fonts.line_height / 5.0).round();
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: rect.left - margin,
+                                right: rect.right + margin,
+                                ..*rect
+                            },
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &hot_background,
+                    );
+                    &hot_text
+                } else {
+                    &brush
+                };
                 let value_rect = match column {
                     Column::Network { .. } => (*rect, &fonts.values),
                     Column::Stats(_) => {
@@ -667,7 +708,7 @@ impl Widget {
                         &text,
                         format,
                         &rect,
-                        &brush,
+                        brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
@@ -678,14 +719,14 @@ impl Widget {
                 // Narrow (vertical) taskbar: columns stacked, full width.
                 let mut y = ((h as f32 - stacked_height(fonts, columns)) / 2.0).round();
                 for column in columns {
-                    for (label, value) in column.lines() {
+                    for line in column.lines() {
                         let rect = D2D_RECT_F {
                             left: fonts.pad,
                             top: y,
                             right: w as f32 - fonts.pad,
                             bottom: y + lh,
                         };
-                        draw_line(&rect, column, label, value);
+                        draw_line(&rect, column, line);
                         y += lh;
                     }
                     y += fonts.gap();
@@ -697,14 +738,14 @@ impl Widget {
                     let (label_w, value_w) = fonts.widths(column);
                     let lines = column.lines();
                     let mut y = ((h as f32 - lh * lines.len() as f32) / 2.0).round();
-                    for (label, value) in lines {
+                    for line in lines {
                         let rect = D2D_RECT_F {
                             left: x,
                             top: y,
                             right: x + label_w + value_w,
                             bottom: y + lh,
                         };
-                        draw_line(&rect, column, label, value);
+                        draw_line(&rect, column, line);
                         y += lh;
                     }
                     x += label_w + value_w + fonts.gap();

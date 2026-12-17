@@ -85,19 +85,24 @@ impl App {
         let mut stats = Vec::new();
         if self.config.show_ram {
             let ram = sensors::ram_percent().map_or_else(|| "--%".into(), format::format_percent);
-            stats.push((widget::LABEL_RAM, ram));
+            stats.push((widget::LABEL_RAM, ram, false));
         }
+        let hot = |celsius: Option<f32>, limit: u32| celsius.is_some_and(|c| c >= limit as f32);
         if self.config.show_cpu_temp {
-            let temperature = format::format_celsius(sensors::cpu_temperature());
-            stats.push((widget::LABEL_CPU, temperature));
+            let celsius = sensors::cpu_temperature();
+            let temperature = format::format_celsius(celsius);
+            let hot = hot(celsius, self.config.hot_cpu_celsius);
+            stats.push((widget::LABEL_CPU, temperature, hot));
         }
         if self.config.show_vram {
             let vram = gpu::vram_percent().map_or_else(|| "--%".into(), format::format_percent);
-            stats.push((widget::LABEL_VRAM, vram));
+            stats.push((widget::LABEL_VRAM, vram, false));
         }
         if self.config.show_gpu_temp {
-            let temperature = format::format_celsius(gpu::temperature());
-            stats.push((widget::LABEL_GPU, temperature));
+            let celsius = gpu::temperature();
+            let temperature = format::format_celsius(celsius);
+            let hot = hot(celsius, self.config.hot_gpu_celsius);
+            stats.push((widget::LABEL_GPU, temperature, hot));
         }
         // Two lines per column, like the speeds.
         for lines in stats.chunks(2) {
