@@ -46,7 +46,7 @@ Open the Settings window by double-clicking the speeds, choosing **Settings…**
 - Position: next to the system tray or at the left edge, plus a pixel shift
 - Which network adapters are counted (default: all physical adapters)
 - Whether the RAM usage, VRAM usage, CPU temperature and GPU temperature are shown
-- From which CPU and GPU temperature (°C) on they are shown white on red
+- Hot warning at: the CPU and GPU temperature (°C) from which they are shown white on red
 - Start with Windows
 
 Settings are saved to `%APPDATA%\Anemon\config.toml`.

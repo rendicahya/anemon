@@ -390,7 +390,7 @@ fn template() -> Vec<u32> {
     );
 
     // Temperatures from these limits on are drawn white on red.
-    t.label("Red from:", 16, 149, 70);
+    t.label("Hot warning at:", 16, 149, 70);
     let number = edit | ES_NUMBER as u32;
     for (name, x, id, spin_id) in [
         ("CPU", 90, ID_HOT_CPU, ID_HOT_CPU_SPIN),
