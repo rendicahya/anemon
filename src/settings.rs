@@ -40,6 +40,8 @@ const ID_HOT_CPU: u16 = 1021;
 const ID_HOT_CPU_SPIN: u16 = 1022;
 const ID_HOT_GPU: u16 = 1023;
 const ID_HOT_GPU_SPIN: u16 = 1024;
+const ID_SHOW_CPU_LOAD: u16 = 1025;
+const ID_SHOW_GPU_LOAD: u16 = 1026;
 /// Posted to the dialog when the elevated setup finished; `wparam` is its
 /// exit code.
 const WM_DIRECT_DONE: u32 = WM_APP + 10;
@@ -267,7 +269,7 @@ fn template() -> Vec<u32> {
     let check = BS_AUTOCHECKBOX as u32 | tab;
     let combo = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | tab;
 
-    let mut t = Template::new("Anemon Settings", 280, 339);
+    let mut t = Template::new("Anemon Settings", 280, 352);
 
     t.item(
         Class::Button,
@@ -277,7 +279,7 @@ fn template() -> Vec<u32> {
         7,
         4,
         266,
-        161,
+        174,
     );
     t.label("Update every:", 16, 20, 70);
     t.item(Class::ComboBox, "", ID_INTERVAL, combo, 90, 18, 70, 100);
@@ -354,50 +356,39 @@ fn template() -> Vec<u32> {
         0,
     );
 
+    // Memory, usage and temperature columns; the CPU row, then the GPU row.
     t.label("Also show:", 16, 115, 70);
-    t.item(Class::Button, "RAM", ID_SHOW_RAM, check, 90, 114, 32, 10);
-    t.item(Class::Button, "VRAM", ID_SHOW_VRAM, check, 124, 114, 36, 10);
-    t.item(
-        Class::Button,
-        "CPU temp.",
-        ID_SHOW_CPU,
-        check,
-        162,
-        114,
-        50,
-        10,
-    );
-    t.item(
-        Class::Button,
-        "GPU temp.",
-        ID_SHOW_GPU,
-        check,
-        214,
-        114,
-        52,
-        10,
-    );
-    t.item(Class::Static, "", ID_CPU_NOTE, SS_LEFT, 16, 127, 192, 16);
+    for (text, id, x, y) in [
+        ("RAM", ID_SHOW_RAM, 90, 114),
+        ("CPU usage", ID_SHOW_CPU_LOAD, 146, 114),
+        ("CPU temp.", ID_SHOW_CPU, 208, 114),
+        ("VRAM", ID_SHOW_VRAM, 90, 127),
+        ("GPU usage", ID_SHOW_GPU_LOAD, 146, 127),
+        ("GPU temp.", ID_SHOW_GPU, 208, 127),
+    ] {
+        t.item(Class::Button, text, id, check, x, y, 56, 10);
+    }
+    t.item(Class::Static, "", ID_CPU_NOTE, SS_LEFT, 16, 140, 192, 16);
     t.item(
         Class::Button,
         "Set up\u{2026}",
         ID_DIRECT,
         button,
         213,
-        127,
+        140,
         52,
         14,
     );
 
     // Temperatures from these limits on are drawn white on red.
-    t.label("Hot warning at:", 16, 149, 70);
+    t.label("Hot warning at:", 16, 162, 70);
     let number = edit | ES_NUMBER as u32;
     for (name, x, id, spin_id) in [
         ("CPU", 90, ID_HOT_CPU, ID_HOT_CPU_SPIN),
         ("GPU", 172, ID_HOT_GPU, ID_HOT_GPU_SPIN),
     ] {
-        t.label(name, x, 149, 18);
-        t.item(Class::Edit, "", id, number, x + 18, 147, 40, 13);
+        t.label(name, x, 162, 18);
+        t.item(Class::Edit, "", id, number, x + 18, 160, 40, 13);
         t.item(
             Class::Named("msctls_updown32"),
             "",
@@ -408,7 +399,7 @@ fn template() -> Vec<u32> {
             0,
             0,
         );
-        t.label("\u{B0}C", x + 61, 149, 14);
+        t.label("\u{B0}C", x + 61, 162, 14);
     }
 
     t.item(
@@ -417,7 +408,7 @@ fn template() -> Vec<u32> {
         ID_STATIC,
         BS_GROUPBOX as u32,
         7,
-        171,
+        184,
         266,
         126,
     );
@@ -427,7 +418,7 @@ fn template() -> Vec<u32> {
         ID_STATIC,
         SS_LEFT,
         16,
-        184,
+        197,
         249,
         16,
     );
@@ -437,7 +428,7 @@ fn template() -> Vec<u32> {
         ID_ADAPTERS,
         LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | tab,
         16,
-        203,
+        216,
         249,
         86,
     );
@@ -448,7 +439,7 @@ fn template() -> Vec<u32> {
         ID_AUTOSTART,
         check,
         9,
-        305,
+        318,
         120,
         10,
     );
@@ -458,7 +449,7 @@ fn template() -> Vec<u32> {
         IDOK as u16,
         BS_DEFPUSHBUTTON as u32 | tab,
         115,
-        319,
+        332,
         50,
         14,
     );
@@ -468,11 +459,11 @@ fn template() -> Vec<u32> {
         IDCANCEL as u16,
         button,
         169,
-        319,
+        332,
         50,
         14,
     );
-    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 319, 50, 14);
+    t.item(Class::Button, "Apply", ID_APPLY, button, 223, 332, 50, 14);
     t.finish()
 }
 
@@ -606,6 +597,8 @@ unsafe fn init(hwnd: HWND) {
 
     for (id, on) in [
         (ID_SHOW_RAM, config.show_ram),
+        (ID_SHOW_CPU_LOAD, config.show_cpu_load),
+        (ID_SHOW_GPU_LOAD, config.show_gpu_load),
         (ID_SHOW_CPU, config.show_cpu_temp),
         (ID_SHOW_GPU, config.show_gpu_temp),
         (ID_SHOW_VRAM, config.show_vram),
@@ -836,6 +829,8 @@ unsafe fn apply(hwnd: HWND) {
         "right".into()
     };
     config.show_ram = IsDlgButtonChecked(hwnd, ID_SHOW_RAM as i32) == BST_CHECKED;
+    config.show_cpu_load = IsDlgButtonChecked(hwnd, ID_SHOW_CPU_LOAD as i32) == BST_CHECKED;
+    config.show_gpu_load = IsDlgButtonChecked(hwnd, ID_SHOW_GPU_LOAD as i32) == BST_CHECKED;
     config.show_cpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_CPU as i32) == BST_CHECKED;
     config.show_gpu_temp = IsDlgButtonChecked(hwnd, ID_SHOW_GPU as i32) == BST_CHECKED;
     config.show_vram = IsDlgButtonChecked(hwnd, ID_SHOW_VRAM as i32) == BST_CHECKED;
@@ -1003,7 +998,9 @@ unsafe extern "system" fn dialog_proc(
                     enable_hot_limits(hwnd);
                     set_dirty(hwnd, true)
                 }
-                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_VRAM => set_dirty(hwnd, true),
+                ID_AUTOSTART | ID_SHOW_RAM | ID_SHOW_VRAM | ID_SHOW_CPU_LOAD | ID_SHOW_GPU_LOAD => {
+                    set_dirty(hwnd, true)
+                }
                 _ if id == IDOK as u16 => {
                     apply(hwnd);
                     DestroyWindow(hwnd);
@@ -1055,7 +1052,7 @@ unsafe extern "system" fn dialog_proc(
 pub fn init_common_controls() {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
     };
     unsafe { InitCommonControlsEx(&icc) };
 }

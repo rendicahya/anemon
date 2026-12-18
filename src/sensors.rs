@@ -1,11 +1,11 @@
-//! RAM usage and CPU temperature.
+//! RAM usage, CPU utilization and CPU temperature.
 //!
 //! Windows has no user-mode API for the real CPU temperature: reading the
 //! sensors needs a kernel driver. So the temperature comes, in order of
 //! preference, from:
 //!
 //! 1. The PawnIO driver, read by Anemon's own elevated helper (`direct.rs`),
-//!    once it is set up in Settings. Intel CPUs only.
+//!    once it is set up in Settings. Intel and AMD Zen CPUs.
 //! 2. LibreHardwareMonitor's Remote Web Server (`data.json` on port 8085).
 //!    LHM 0.9.6 and later no longer publish their sensors over WMI.
 //! 3. LibreHardwareMonitor (older versions) or OpenHardwareMonitor over WMI.
@@ -20,7 +20,7 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -34,15 +34,61 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-/// Physical memory in use, in percent.
-pub fn ram_percent() -> Option<u32> {
+pub struct Memory {
+    /// Physical memory in use, in percent.
+    pub percent: u32,
+    /// Bytes in use and installed.
+    pub used: u64,
+    pub total: u64,
+}
+
+pub fn memory() -> Option<Memory> {
     let mut status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.dwMemoryLoad)
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then(|| Memory {
+        percent: status.dwMemoryLoad,
+        used: status.ullTotalPhys.saturating_sub(status.ullAvailPhys),
+        total: status.ullTotalPhys,
+    })
+}
+
+/// The CPU utilization over all cores since the previous read, from the
+/// system's idle and busy times (as Task Manager shows it).
+#[derive(Default)]
+pub struct CpuLoad {
+    /// (idle, total) times at the previous read, in 100 ns.
+    previous: Option<(u64, u64)>,
+}
+
+impl CpuLoad {
+    /// In percent; `None` at the first read.
+    pub fn read(&mut self) -> Option<f32> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+        if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let time = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        // Kernel time includes the idle time.
+        let now = (time(idle), time(kernel) + time(user));
+        let previous = self.previous.replace(now)?;
+        load_between(previous, now)
+    }
+}
+
+fn load_between((idle0, total0): (u64, u64), (idle1, total1): (u64, u64)) -> Option<f32> {
+    let total = total1.checked_sub(total0).filter(|&t| t > 0)?;
+    let idle = idle1.saturating_sub(idle0).min(total);
+    Some(((total - idle) as f64 / total as f64 * 100.0) as f32)
 }
 
 const READ_EVERY: Duration = Duration::from_secs(2);
@@ -55,13 +101,29 @@ struct Shared {
     recheck_direct: AtomicBool,
     /// Latest CPU temperature in tenths of a degree Celsius.
     tenths: AtomicI32,
+    /// Where it came from: an index into `SOURCES`.
+    source: AtomicU8,
 }
 
 static SHARED: Shared = Shared {
     enabled: AtomicBool::new(false),
     recheck_direct: AtomicBool::new(false),
     tenths: AtomicI32::new(NO_READING),
+    source: AtomicU8::new(0),
 };
+
+/// Where a CPU temperature can come from, for the tooltip and the log.
+const SOURCES: [&str; 4] = [
+    "none",
+    "PawnIO",
+    "LibreHardwareMonitor",
+    "hardware monitor (WMI)",
+];
+
+/// Where the latest CPU temperature came from.
+pub fn cpu_temperature_source() -> &'static str {
+    SOURCES[(SHARED.source.load(Ordering::Relaxed) as usize).min(SOURCES.len() - 1)]
+}
 static WORKER: OnceLock<Thread> = OnceLock::new();
 
 /// Starts or pauses the background temperature readings.
@@ -122,7 +184,7 @@ struct Reader {
     direct: crate::direct::Client,
     locator: Option<IWbemLocator>,
     monitor: Option<IWbemServices>,
-    logged: Option<&'static str>,
+    logged: Option<u8>,
 }
 
 const MONITOR_NAMESPACES: [&str; 2] = [r"root\LibreHardwareMonitor", r"root\OpenHardwareMonitor"];
@@ -133,24 +195,25 @@ impl Reader {
             self.direct.recheck();
         }
         if let Some(c) = self.direct.read() {
-            self.log_source("PawnIO (Anemon helper)");
+            self.log_source(1);
             return Some(c);
         }
         if let Some(c) = web_server_cpu_temperature() {
-            self.log_source("LibreHardwareMonitor web server");
+            self.log_source(2);
             return Some(c);
         }
         if let Some(c) = self.read_monitor() {
-            self.log_source("hardware monitor (WMI)");
+            self.log_source(3);
             return Some(c);
         }
-        self.log_source("none");
+        self.log_source(0);
         None
     }
 
-    fn log_source(&mut self, source: &'static str) {
+    fn log_source(&mut self, source: u8) {
+        SHARED.source.store(source, Ordering::Relaxed);
         if self.logged != Some(source) {
-            crate::debug!("CPU temperature source: {source}");
+            crate::debug!("CPU temperature source: {}", SOURCES[source as usize]);
             self.logged = Some(source);
         }
     }
@@ -516,8 +579,23 @@ mod tests {
 
     #[test]
     fn ram_is_a_percentage() {
-        let ram = ram_percent().expect("GlobalMemoryStatusEx");
-        assert!((1..=100).contains(&ram));
+        let ram = memory().expect("GlobalMemoryStatusEx");
+        assert!((1..=100).contains(&ram.percent));
+        assert!(ram.used > 0 && ram.used <= ram.total);
+    }
+
+    #[test]
+    fn cpu_load() {
+        assert_eq!(load_between((0, 0), (750, 1000)), Some(25.0));
+        assert_eq!(load_between((0, 0), (1000, 1000)), Some(0.0));
+        // No time passed, or the counters went backwards.
+        assert_eq!(load_between((5, 10), (5, 10)), None);
+        assert_eq!(load_between((5, 10), (0, 0)), None);
+        let mut load = CpuLoad::default();
+        assert_eq!(load.read(), None);
+        std::thread::sleep(Duration::from_millis(100));
+        let percent = load.read().expect("a second read");
+        assert!((0.0..=100.0).contains(&percent));
     }
 
     #[test]

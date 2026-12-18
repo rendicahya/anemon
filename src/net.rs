@@ -13,6 +13,10 @@ type Counters = HashMap<u64, (u64, u64)>;
 pub struct NetMonitor {
     previous: Counters,
     interfaces: Vec<String>,
+    /// Adapter names by LUID, of the counted adapters.
+    names: HashMap<u64, String>,
+    /// Bytes (received, sent) of each counted adapter at the last poll.
+    last: Vec<(String, u64, u64)>,
 }
 
 impl NetMonitor {
@@ -20,6 +24,8 @@ impl NetMonitor {
         let mut monitor = Self {
             previous: HashMap::new(),
             interfaces,
+            names: HashMap::new(),
+            last: Vec::new(),
         };
         monitor.previous = monitor.read();
         monitor
@@ -36,8 +42,15 @@ impl NetMonitor {
     pub fn poll(&mut self) -> (u64, u64) {
         let current = self.read();
         let delta = delta(&self.previous, &current);
+        self.last = per_adapter(&self.previous, &current, &self.names);
         self.previous = current;
         delta
+    }
+
+    /// Bytes (received, sent) of each counted adapter at the last poll, by
+    /// adapter name.
+    pub fn per_adapter(&self) -> &[(String, u64, u64)] {
+        &self.last
     }
 
     fn wanted(&self, flags: u8, alias: &[u16]) -> bool {
@@ -55,7 +68,7 @@ impl NetMonitor {
             .any(|name| name.trim().eq_ignore_ascii_case(alias.trim()))
     }
 
-    fn read(&self) -> Counters {
+    fn read(&mut self) -> Counters {
         let mut counters = HashMap::new();
         unsafe {
             let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -71,7 +84,11 @@ impl NetMonitor {
                 if !self.wanted(row.InterfaceAndOperStatusFlags._bitfield, &row.Alias) {
                     continue;
                 }
-                counters.insert(row.InterfaceLuid.Value, (row.InOctets, row.OutOctets));
+                let luid = row.InterfaceLuid.Value;
+                counters.insert(luid, (row.InOctets, row.OutOctets));
+                self.names
+                    .entry(luid)
+                    .or_insert_with(|| String::from_utf16_lossy(until_nul(&row.Alias)));
             }
             FreeMibTable(table as *const _);
         }
@@ -131,6 +148,24 @@ fn until_nul(s: &[u16]) -> &[u16] {
     &s[..end]
 }
 
+/// Each interface's increase, by name, sorted by name.
+fn per_adapter(
+    previous: &Counters,
+    current: &Counters,
+    names: &HashMap<u64, String>,
+) -> Vec<(String, u64, u64)> {
+    let mut list: Vec<(String, u64, u64)> = current
+        .iter()
+        .filter_map(|(luid, &(rx, tx))| {
+            let &(prx, ptx) = previous.get(luid)?;
+            let name = names.get(luid).cloned().unwrap_or_default();
+            Some((name, rx.saturating_sub(prx), tx.saturating_sub(ptx)))
+        })
+        .collect();
+    list.sort_by_key(|(name, ..)| name.to_lowercase());
+    list
+}
+
 /// Sums per-interface increases. Interfaces that appeared, vanished or whose
 /// counters went backwards (adapter reset) contribute nothing.
 fn delta(previous: &Counters, current: &Counters) -> (u64, u64) {
@@ -152,6 +187,14 @@ mod tests {
         let previous = HashMap::from([(1, (100, 50)), (2, (1000, 1000)), (3, (5, 5))]);
         let current = HashMap::from([(1, (150, 80)), (2, (10, 10)), (4, (999, 999))]);
         assert_eq!(delta(&previous, &current), (50, 30));
+        let names = HashMap::from([(1, "Wi-Fi".to_string()), (2, "Ethernet".to_string())]);
+        assert_eq!(
+            per_adapter(&previous, &current, &names),
+            [
+                ("Ethernet".to_string(), 0, 0),
+                ("Wi-Fi".to_string(), 50, 30)
+            ]
+        );
     }
 
     #[test]

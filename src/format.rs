@@ -64,6 +64,11 @@ pub fn format_celsius(celsius: Option<f32>) -> String {
     }
 }
 
+/// "7.2 GB": bytes in binary gigabytes (as Task Manager shows memory).
+pub fn format_gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
 /// Width reserved for a `format_percent` output; "100%" widens the column.
 pub const TYPICAL_PERCENT: &str = "88%";
 /// Width reserved for a `format_celsius` output; "100°C" widens the column.
@@ -71,7 +76,7 @@ pub const TYPICAL_CELSIUS: &str = "88\u{B0}C";
 
 #[cfg(test)]
 mod tests {
-    use super::{format_celsius, format_percent, format_rate};
+    use super::{format_celsius, format_gigabytes, format_percent, format_rate};
 
     #[test]
     fn stats() {
@@ -81,6 +86,7 @@ mod tests {
         assert_eq!(format_celsius(Some(52.6)), "53\u{B0}C");
         assert_eq!(format_celsius(None), "-");
         assert_eq!(format_celsius(Some(f32::NAN)), "-");
+        assert_eq!(format_gigabytes(3 << 29), "1.5 GB");
     }
 
     #[test]

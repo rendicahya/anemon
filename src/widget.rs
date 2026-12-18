@@ -9,7 +9,7 @@
 //! which gives properly antialiased text with real per-pixel alpha.
 
 use crate::config::{Config, DEFAULT_FONT};
-use crate::format::{widest_samples, TYPICAL_CELSIUS, TYPICAL_PERCENT};
+use crate::format::widest_samples;
 use crate::sys::wide;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -45,25 +45,32 @@ pub const LABEL_CPU: &str = "CPU";
 pub const LABEL_GPU: &str = "GPU";
 pub const LABEL_VRAM: &str = "VRAM";
 
-/// One column of text on the widget. Lines are a label and a value (right-
-/// aligned for speeds, right after the label for stats); every column has a
-/// fixed width so it does not jitter.
+/// One line of a stats column, e.g. "CPU 12% 52°C".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stat {
+    pub label: &'static str,
+    /// The values, each with a sample that reserves its width ("88%").
+    pub values: Vec<(String, &'static str)>,
+    /// Too hot a temperature: the line is drawn white on red.
+    pub hot: bool,
+}
+
+/// One column of text on the widget. Speeds are right-aligned; stat values
+/// sit right after their label. Every column has a fixed width so it does not
+/// jitter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
     /// Upload and download speed.
     Network { up: String, down: String },
-    /// RAM usage, CPU temperature: (label, value, hot). A hot line (too high
-    /// a temperature) is drawn white on red.
-    Stats(Vec<(&'static str, String, bool)>),
+    /// RAM usage, CPU usage and temperature, ...
+    Stats(Vec<Stat>),
 }
 
 impl Column {
-    fn lines(&self) -> Vec<(&str, &str, bool)> {
+    fn line_count(&self) -> usize {
         match self {
-            Column::Network { up, down } => {
-                vec![(ARROW_UP, up, false), (ARROW_DOWN, down, false)]
-            }
-            Column::Stats(lines) => lines.iter().map(|(l, v, h)| (*l, v.as_str(), *h)).collect(),
+            Column::Network { .. } => 2,
+            Column::Stats(lines) => lines.len(),
         }
     }
 }
@@ -91,25 +98,55 @@ struct Fonts {
     line_height: f32,
     arrow_width: f32,
     value_width: f32,
-    /// (label, label width incl. a trailing space, value width: a typical
-    /// two-digit value, or the widest value seen since, see `fit_stats`).
-    stat_widths: Vec<(&'static str, f32, f32)>,
+    /// (label, its width incl. a trailing space).
+    label_widths: Vec<(&'static str, f32)>,
+    /// Width of each stat value slot, by (label, position in the line,
+    /// sample): the sample's width, or the widest value seen since, see
+    /// `fit_stats`.
+    slots: Vec<(SlotKey, f32)>,
+    /// Space between two values on a line.
+    space: f32,
     pad: f32,
 }
 
+type SlotKey = (&'static str, usize, &'static str);
+
 impl Fonts {
+    fn slot(&self, key: SlotKey) -> f32 {
+        self.slots
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(0.0, |(_, w)| *w)
+    }
+
+    fn label_width(&self, label: &str) -> f32 {
+        self.label_widths
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map_or(0.0, |(_, w)| *w)
+    }
+
+    /// Width of a stat line's values, the spaces between them included.
+    fn values_width(&self, stat: &Stat) -> f32 {
+        let slots: f32 = stat
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, (_, sample))| self.slot((stat.label, i, sample)))
+            .sum();
+        slots + self.space * stat.values.len().saturating_sub(1) as f32
+    }
+
     /// (label width, value width) of a column. A stats column is only as wide
     /// as its own labels and values need, so "RAM 45%" has no "VRAM"/"°C" gap.
     fn widths(&self, column: &Column) -> (f32, f32) {
         match column {
             Column::Network { .. } => (self.arrow_width, self.value_width),
-            Column::Stats(lines) => lines.iter().fold((0.0, 0.0), |(lw, vw), (label, ..)| {
-                let (l, v) = self
-                    .stat_widths
-                    .iter()
-                    .find(|(name, ..)| name == label)
-                    .map_or((0.0, 0.0), |&(_, l, v)| (l, v));
-                (f32::max(lw, l), f32::max(vw, v))
+            Column::Stats(lines) => lines.iter().fold((0.0, 0.0), |(lw, vw), stat| {
+                (
+                    f32::max(lw, self.label_width(stat.label)),
+                    f32::max(vw, self.values_width(stat)),
+                )
             }),
         }
     }
@@ -253,15 +290,11 @@ impl Renderer {
             .iter()
             .map(|s| measure(s))
             .fold(0.0, f32::max);
-        let stat_widths = [
-            (LABEL_RAM, TYPICAL_PERCENT),
-            (LABEL_VRAM, TYPICAL_PERCENT),
-            (LABEL_CPU, TYPICAL_CELSIUS),
-            (LABEL_GPU, TYPICAL_CELSIUS),
-        ]
-        .iter()
-        .map(|&(label, sample)| (label, measure(&format!("{label} ")), measure(sample)))
-        .collect();
+        let label_widths = [LABEL_RAM, LABEL_VRAM, LABEL_CPU, LABEL_GPU]
+            .iter()
+            .map(|&label| (label, measure(&format!("{label} "))))
+            .collect();
+        let space = measure(" ");
         let em = metrics.designUnitsPerEm.max(1) as f32;
         let line_height = (metrics.ascent + metrics.descent) as f32 / em * size;
 
@@ -272,7 +305,9 @@ impl Renderer {
             line_height: line_height.ceil(),
             arrow_width,
             value_width,
-            stat_widths,
+            label_widths,
+            slots: Vec::new(),
+            space,
             pad: (4 * dpi / 96) as f32,
         })
     }
@@ -301,11 +336,63 @@ pub struct Widget {
     vertical: bool,
     drawn: Option<(Vec<Column>, (u8, u8, u8))>,
     shown: bool,
+    /// The tooltip with the details, and its current text (NUL-terminated).
+    tooltip: HWND,
+    tooltip_text: Vec<u16>,
+    tooltip_shown: bool,
+}
+
+/// The tooltip's one tool. It is a tracking tool, shown and placed by us:
+/// a tooltip that watches the mouse itself does not show for a window inside
+/// the taskbar (another process's window).
+unsafe fn tool_info(widget: HWND, text: *mut u16) -> windows_sys::Win32::UI::Controls::TTTOOLINFOW {
+    use windows_sys::Win32::UI::Controls::*;
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: widget,
+        uId: 1,
+        lpszText: text,
+        ..std::mem::zeroed()
+    }
+}
+
+/// Creates the tooltip with the details. It is owned by `owner` (our own
+/// top-level window), not by the taskbar.
+unsafe fn create_tooltip(
+    instance: *mut c_void,
+    widget: HWND,
+    owner: HWND,
+    text: &mut [u16],
+) -> HWND {
+    use windows_sys::Win32::UI::Controls::*;
+    let tooltip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        owner,
+        null_mut(),
+        instance,
+        null(),
+    );
+    if tooltip.is_null() {
+        return tooltip;
+    }
+    let tool = tool_info(widget, text.as_mut_ptr());
+    SendMessageW(tooltip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+    // A maximum width makes "\r\n" start a new line.
+    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 1000);
+    tooltip
 }
 
 /// Height of all columns stacked on top of each other.
 fn stacked_height(fonts: &Fonts, columns: &[Column]) -> f32 {
-    let lines: usize = columns.iter().map(|c| c.lines().len()).sum();
+    let lines: usize = columns.iter().map(Column::line_count).sum();
     fonts.line_height * lines as f32 + fonts.gap() * columns.len().saturating_sub(1) as f32
 }
 
@@ -369,7 +456,7 @@ fn taskbar_covered(taskbar: HWND) -> bool {
 
 impl Widget {
     /// Creates the widget window. Returns `None` if there is no taskbar yet.
-    pub fn new(instance: *mut c_void) -> Option<Self> {
+    pub fn new(instance: *mut c_void, owner: HWND) -> Option<Self> {
         let taskbar = find_taskbar();
         if taskbar.is_null() {
             return None;
@@ -436,7 +523,118 @@ impl Widget {
                 vertical: false,
                 drawn: None,
                 shown: false,
+                tooltip: create_tooltip(instance, hwnd, owner, &mut [0]),
+                tooltip_text: vec![0],
+                tooltip_shown: false,
             })
+        }
+    }
+
+    /// Sets the tooltip's text; lines are separated by "\n".
+    pub fn set_tooltip(&mut self, text: &str) {
+        let text = wide(&text.replace('\n', "\r\n"));
+        if self.tooltip.is_null() || text == self.tooltip_text {
+            return;
+        }
+        self.tooltip_text = text;
+        unsafe {
+            use windows_sys::Win32::UI::Controls::*;
+            let tool = tool_info(self.hwnd, self.tooltip_text.as_mut_ptr());
+            SendMessageW(
+                self.tooltip,
+                TTM_UPDATETIPTEXTW,
+                0,
+                &tool as *const _ as isize,
+            );
+        }
+        if self.tooltip_shown {
+            // Its size may have changed.
+            self.place_tooltip();
+        }
+    }
+
+    /// Shows or hides the tooltip.
+    pub fn show_tooltip(&mut self, show: bool) {
+        if self.tooltip.is_null() || show == self.tooltip_shown {
+            return;
+        }
+        self.tooltip_shown = show;
+        if show {
+            self.place_tooltip();
+        }
+        unsafe {
+            use windows_sys::Win32::UI::Controls::*;
+            let tool = tool_info(self.hwnd, null_mut());
+            SendMessageW(
+                self.tooltip,
+                TTM_TRACKACTIVATE,
+                show as usize,
+                &tool as *const _ as isize,
+            );
+        }
+    }
+
+    /// Puts the tooltip next to the taskbar, over the widget, inside the
+    /// monitor.
+    fn place_tooltip(&self) {
+        use windows_sys::Win32::UI::Controls::*;
+        let Some(widget) = window_rect(self.hwnd) else {
+            return;
+        };
+        unsafe {
+            let tool = tool_info(self.hwnd, null_mut());
+            let size = SendMessageW(
+                self.tooltip,
+                TTM_GETBUBBLESIZE,
+                0,
+                &tool as *const _ as isize,
+            ) as u32;
+            let (w, h) = ((size & 0xFFFF) as i32, (size >> 16) as i32);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            );
+            let m = info.rcMonitor;
+            let gap = 8;
+            let (x, y) = if self.vertical {
+                // Beside a vertical taskbar, on the screen side.
+                let x = if widget.left - m.left > m.right - widget.right {
+                    widget.left - w - gap
+                } else {
+                    widget.right + gap
+                };
+                (x, widget.top)
+            } else {
+                // Above a bottom taskbar, below a top one.
+                let y = if widget.top - m.top > m.bottom - widget.bottom {
+                    widget.top - h - gap
+                } else {
+                    widget.bottom + gap
+                };
+                ((widget.left + widget.right - w) / 2, y)
+            };
+            let x = x.clamp(m.left, (m.right - w).max(m.left));
+            let y = y.clamp(m.top, (m.bottom - h).max(m.top));
+            SendMessageW(
+                self.tooltip,
+                TTM_TRACKPOSITION,
+                0,
+                (x as u16 as isize) | ((y as u16 as isize) << 16),
+            );
+        }
+    }
+
+    /// Whether the mouse is on the widget.
+    pub fn hovered(&self) -> bool {
+        let mut cursor = POINT { x: 0, y: 0 };
+        unsafe {
+            self.shown
+                && GetCursorPos(&mut cursor) != 0
+                && window_rect(self.hwnd).is_some_and(|r| {
+                    (r.left..r.right).contains(&cursor.x) && (r.top..r.bottom).contains(&cursor.y)
+                })
         }
     }
 
@@ -457,6 +655,7 @@ impl Widget {
             }
 
             if taskbar_covered(taskbar) {
+                self.show_tooltip(false);
                 if self.shown {
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.shown = false;
@@ -526,14 +725,23 @@ impl Widget {
         let Some(fonts) = self.fonts.as_mut() else {
             return;
         };
+        let measure = |text: &str| self.renderer.measure(&fonts.arrows, text);
         for column in columns {
             let Column::Stats(lines) = column else {
                 continue;
             };
-            for (label, value, _) in lines {
-                let width = self.renderer.measure(&fonts.arrows, value);
-                if let Some(slot) = fonts.stat_widths.iter_mut().find(|(l, ..)| l == label) {
-                    slot.2 = slot.2.max(width);
+            for stat in lines {
+                if !fonts.label_widths.iter().any(|(l, _)| *l == stat.label) {
+                    let width = measure(&format!("{} ", stat.label));
+                    fonts.label_widths.push((stat.label, width));
+                }
+                for (i, (value, sample)) in stat.values.iter().enumerate() {
+                    let key = (stat.label, i, *sample);
+                    let width = measure(value);
+                    match fonts.slots.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, slot)) => *slot = slot.max(width),
+                        None => fonts.slots.push((key, measure(sample).max(width))),
+                    }
                 }
             }
         }
@@ -668,11 +876,28 @@ impl Widget {
             )?;
             let hot_background = target.CreateSolidColorBrush(&HOT_BACKGROUND, None)?;
             let hot_text = target.CreateSolidColorBrush(&HOT_TEXT, None)?;
+            let text_at =
+                |text: &str,
+                 rect: &D2D_RECT_F,
+                 format: &IDWriteTextFormat,
+                 brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush| {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    target.DrawText(
+                        &text,
+                        format,
+                        rect,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                };
             // Speeds are right-aligned so their digits line up; stats sit
             // right after their label ("RAM 47%"), the column width stays fixed.
-            let draw_line = |rect: &D2D_RECT_F,
-                             column: &Column,
-                             (label, value, hot): (&str, &str, bool)| {
+            let draw_line = |rect: &D2D_RECT_F, column: &Column, line: usize| {
+                let hot = match column {
+                    Column::Network { .. } => false,
+                    Column::Stats(lines) => lines[line].hot,
+                };
                 let brush = if hot {
                     // Half the padding on each side: columns are two apart.
                     let margin = fonts.pad / 2.0;
@@ -693,25 +918,31 @@ impl Widget {
                 } else {
                     &brush
                 };
-                let value_rect = match column {
-                    Column::Network { .. } => (*rect, &fonts.values),
-                    Column::Stats(_) => {
-                        let mut r = *rect;
-                        r.left += fonts.widths(column).0;
-                        (r, &fonts.arrows)
+                match column {
+                    Column::Network { up, down } => {
+                        let (arrow, value) = if line == 0 {
+                            (ARROW_UP, up)
+                        } else {
+                            (ARROW_DOWN, down)
+                        };
+                        text_at(arrow, rect, &fonts.arrows, brush);
+                        text_at(value, rect, &fonts.values, brush);
                     }
-                };
-                for (text, (rect, format)) in [(label, (*rect, &fonts.arrows)), (value, value_rect)]
-                {
-                    let text: Vec<u16> = text.encode_utf16().collect();
-                    target.DrawText(
-                        &text,
-                        format,
-                        &rect,
-                        brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    Column::Stats(lines) => {
+                        let stat = &lines[line];
+                        text_at(stat.label, rect, &fonts.arrows, brush);
+                        let mut x = rect.left + fonts.widths(column).0;
+                        for (i, (value, sample)) in stat.values.iter().enumerate() {
+                            let width = fonts.slot((stat.label, i, sample));
+                            let slot = D2D_RECT_F {
+                                left: x,
+                                right: x + width,
+                                ..*rect
+                            };
+                            text_at(value, &slot, &fonts.arrows, brush);
+                            x += width + fonts.space;
+                        }
+                    }
                 }
             };
             let lh = fonts.line_height;
@@ -719,7 +950,7 @@ impl Widget {
                 // Narrow (vertical) taskbar: columns stacked, full width.
                 let mut y = ((h as f32 - stacked_height(fonts, columns)) / 2.0).round();
                 for column in columns {
-                    for line in column.lines() {
+                    for line in 0..column.line_count() {
                         let rect = D2D_RECT_F {
                             left: fonts.pad,
                             top: y,
@@ -736,9 +967,9 @@ impl Widget {
                 let mut x = fonts.pad;
                 for column in columns {
                     let (label_w, value_w) = fonts.widths(column);
-                    let lines = column.lines();
-                    let mut y = ((h as f32 - lh * lines.len() as f32) / 2.0).round();
-                    for line in lines {
+                    let lines = column.line_count();
+                    let mut y = ((h as f32 - lh * lines as f32) / 2.0).round();
+                    for line in 0..lines {
                         let rect = D2D_RECT_F {
                             left: x,
                             top: y,
@@ -780,6 +1011,9 @@ impl Widget {
 impl Drop for Widget {
     fn drop(&mut self) {
         unsafe {
+            if !self.tooltip.is_null() && IsWindow(self.tooltip) != 0 {
+                DestroyWindow(self.tooltip);
+            }
             if IsWindow(self.hwnd) != 0 {
                 DestroyWindow(self.hwnd);
             }

@@ -62,7 +62,7 @@ struct Block {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
-    /// Not an Intel CPU, so no direct reading.
+    /// Neither an Intel nor an AMD Zen CPU, so no direct reading.
     UnsupportedCpu,
     /// PawnIO is not installed.
     NoDriver,
@@ -169,8 +169,9 @@ pub fn run_elevated(arg: &str) -> u32 {
 
 /// Elevated: checks that PawnIO works, then registers the task.
 pub fn install_task() -> u32 {
-    if let Err(why) = crate::pawnio::Msr::open().and_then(|msr| {
-        msr.temperature()
+    if let Err(why) = crate::pawnio::Sensor::open().and_then(|sensor| {
+        sensor
+            .temperature()
             .map(|_| ())
             .ok_or_else(|| "no reading".to_string())
     }) {
@@ -363,8 +364,8 @@ pub fn run_helper() {
     {
         return;
     }
-    let msr = match crate::pawnio::Msr::open() {
-        Ok(msr) => msr,
+    let sensor = match crate::pawnio::Sensor::open() {
+        Ok(sensor) => sensor,
         Err(why) => {
             crate::debug!("sensor helper: {why}");
             return;
@@ -376,7 +377,7 @@ pub fn run_helper() {
     };
     let mut missed = 0;
     loop {
-        let tenths = msr
+        let tenths = sensor
             .temperature()
             .map_or(NO_READING, |c| (c * 10.0).round() as i32);
         let block = view.block();
@@ -411,7 +412,7 @@ pub struct Client {
     started: Option<u64>,
     /// The task was not there last time; checked again after a while.
     no_task_until: Option<u64>,
-    /// Whether this machine can read directly at all (Intel CPU, PawnIO).
+    /// Whether this machine can read directly at all (supported CPU, PawnIO).
     possible: Option<bool>,
 }
 

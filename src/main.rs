@@ -1,7 +1,8 @@
 //! Anemon: A network monitor.
 //!
 //! Shows the current download and upload speed on the Windows taskbar, and
-//! optionally the RAM and VRAM usage and the CPU and GPU temperature.
+//! optionally the RAM and VRAM usage, the CPU and GPU usage and their
+//! temperatures. Its tooltip has the details.
 
 #![windows_subsystem = "windows"]
 
@@ -17,14 +18,15 @@ mod sys;
 mod widget;
 
 use config::Config;
+use format::{TYPICAL_CELSIUS, TYPICAL_PERCENT};
 use net::NetMonitor;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 use sys::wide;
-use widget::{Column, Widget};
+use widget::{Column, Stat, Widget};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -39,10 +41,16 @@ pub const HOST_CLASS: &str = "AnemonHost";
 /// Resource ID of the icon embedded by `build.rs` (`assets/anemon.rc`).
 pub const APP_ICON_ID: u16 = 1;
 const TIMER_ID: usize = 1;
+/// Watches the mouse while it is on the widget, for the tooltip.
+const TIMER_HOVER: usize = 2;
+/// How long the mouse rests on the widget before the tooltip shows.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 const WM_SHOW_MENU: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 /// Appbar notifications from the shell (a full-screen window opened/closed).
 const WM_APPBAR: u32 = WM_APP + 3;
+/// The mouse came onto the widget.
+const WM_REFRESH: u32 = WM_APP + 4;
 
 const CMD_AUTOSTART: usize = 1;
 const CMD_SETTINGS: usize = 2;
@@ -50,6 +58,8 @@ const CMD_EXIT: usize = 3;
 const CMD_INTERVAL_BASE: usize = 100;
 
 static HOST: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// The mouse was on the widget at the last tick.
+static HOVERED: AtomicBool = AtomicBool::new(false);
 
 struct App {
     instance: *mut c_void,
@@ -57,7 +67,11 @@ struct App {
     config: Config,
     light_taskbar: bool,
     net: NetMonitor,
+    cpu_load: sensors::CpuLoad,
+    gpus: gpu::Monitor,
     sampled: Instant,
+    /// Since when the mouse is on the widget.
+    hover_since: Option<Instant>,
     widget: Option<Widget>,
     taskbar_created: u32,
 }
@@ -77,47 +91,138 @@ impl App {
         let now = Instant::now();
         let seconds = now.duration_since(self.sampled).as_secs_f64().max(1e-3);
         self.sampled = now;
+        let config = &self.config;
         let (received, sent) = self.net.poll();
-        let base = self.config.unit_base as f64;
-        let down = format::format_rate(received as f64 / seconds, base);
-        let up = format::format_rate(sent as f64 / seconds, base);
-        let mut columns = vec![Column::Network { up, down }];
+        let base = config.unit_base as f64;
+        let rate = |bytes: u64| format::format_rate(bytes as f64 / seconds, base);
+        let mut columns = vec![Column::Network {
+            up: rate(sent),
+            down: rate(received),
+        }];
+
+        // The details are gathered only while the mouse is on the widget
+        // (for its tooltip), or when the widget shows them.
+        let hovered = HOVERED.load(Ordering::Relaxed);
+        let memory = sensors::memory();
+        let cpu_load = self.cpu_load.read();
+        let cpu_temp = config
+            .show_cpu_temp
+            .then(sensors::cpu_temperature)
+            .flatten();
+        let want_vram = config.show_vram || hovered;
+        let want_gpu_load = config.show_gpu_load || hovered;
+        let gpus = if want_vram || want_gpu_load || config.show_gpu_temp {
+            self.gpus.read(want_vram, want_gpu_load)
+        } else {
+            Vec::new()
+        };
+        let gpu_temp = gpu::hottest(&gpus);
+
+        let percent = |p: Option<f32>| {
+            p.map_or_else(
+                || "--%".into(),
+                |p| format::format_percent(p.round() as u32),
+            )
+        };
+        let celsius = |c: Option<f32>| (format::format_celsius(c), TYPICAL_CELSIUS);
+        let hot = |c: Option<f32>, limit: u32| c.is_some_and(|c| c >= limit as f32);
         let mut stats = Vec::new();
-        if self.config.show_ram {
-            let ram = sensors::ram_percent().map_or_else(|| "--%".into(), format::format_percent);
-            stats.push((widget::LABEL_RAM, ram, false));
-        }
-        let hot = |celsius: Option<f32>, limit: u32| celsius.is_some_and(|c| c >= limit as f32);
-        if self.config.show_cpu_temp {
-            let celsius = sensors::cpu_temperature();
-            let temperature = format::format_celsius(celsius);
-            let hot = hot(celsius, self.config.hot_cpu_celsius);
-            stats.push((widget::LABEL_CPU, temperature, hot));
-        }
-        if self.config.show_vram {
-            let vram = gpu::vram_percent().map_or_else(|| "--%".into(), format::format_percent);
-            stats.push((widget::LABEL_VRAM, vram, false));
-        }
-        if self.config.show_gpu_temp {
-            let celsius = gpu::temperature();
-            let temperature = format::format_celsius(celsius);
-            let hot = hot(celsius, self.config.hot_gpu_celsius);
-            stats.push((widget::LABEL_GPU, temperature, hot));
-        }
+        let mut stat = |label, values: Vec<(String, &'static str)>, hot| {
+            if !values.is_empty() {
+                stats.push(Stat { label, values, hot });
+            }
+        };
+        let ram = memory.as_ref().map(|m| m.percent as f32);
+        let vram = gpu::fullest_vram(&gpus).map(|p| p as f32);
+        stat(
+            widget::LABEL_RAM,
+            when(config.show_ram, || (percent(ram), TYPICAL_PERCENT)),
+            false,
+        );
+        stat(
+            widget::LABEL_CPU,
+            [
+                when(config.show_cpu_load, || {
+                    (percent(cpu_load), TYPICAL_PERCENT)
+                }),
+                when(config.show_cpu_temp, || celsius(cpu_temp)),
+            ]
+            .concat(),
+            config.show_cpu_temp && hot(cpu_temp, config.hot_cpu_celsius),
+        );
+        stat(
+            widget::LABEL_VRAM,
+            when(config.show_vram, || (percent(vram), TYPICAL_PERCENT)),
+            false,
+        );
+        stat(
+            widget::LABEL_GPU,
+            [
+                when(config.show_gpu_load, || {
+                    (percent(gpu::busiest(&gpus)), TYPICAL_PERCENT)
+                }),
+                when(config.show_gpu_temp, || celsius(gpu_temp)),
+            ]
+            .concat(),
+            config.show_gpu_temp && hot(gpu_temp, config.hot_gpu_celsius),
+        );
         // Two lines per column, like the speeds.
         for lines in stats.chunks(2) {
             columns.push(Column::Stats(lines.to_vec()));
         }
 
+        let adapters: Vec<(String, String, String)> = self
+            .net
+            .per_adapter()
+            .iter()
+            .map(|(name, rx, tx)| (name.clone(), rate(*rx), rate(*tx)))
+            .collect();
+        let tooltip = details(&Details {
+            adapters: &adapters,
+            memory: memory.as_ref().map(|m| (m.used, m.total, m.percent)),
+            cpu_load,
+            cpu_temp: config
+                .show_cpu_temp
+                .then(|| (cpu_temp, sensors::cpu_temperature_source())),
+            gpus: &gpus,
+        });
+
         if self.widget.is_none() {
-            self.widget = Widget::new(self.instance);
+            self.widget = Widget::new(self.instance, self.host);
         }
         let color = self.config.color(self.light_taskbar);
         if let Some(widget) = &mut self.widget {
+            widget.set_tooltip(&tooltip);
             if !widget.update(&self.config, &columns, color) {
                 self.widget = None;
             }
         }
+    }
+
+    /// The mouse came onto the widget: gather the details for the tooltip,
+    /// and watch until the mouse leaves.
+    fn hover_started(&mut self) {
+        self.hover_since = Some(Instant::now());
+        self.tick();
+        unsafe { SetTimer(self.host, TIMER_HOVER, 100, None) };
+    }
+
+    /// Shows the tooltip once the mouse rested on the widget for a moment,
+    /// hides it when the mouse left.
+    fn check_hover(&mut self) {
+        let since = self.hover_since;
+        if let Some(widget) = self.widget.as_mut().filter(|w| w.hovered()) {
+            if since.is_some_and(|t| t.elapsed() >= TOOLTIP_DELAY) {
+                widget.show_tooltip(true);
+            }
+            return;
+        }
+        if let Some(widget) = &mut self.widget {
+            widget.show_tooltip(false);
+        }
+        self.hover_since = None;
+        HOVERED.store(false, Ordering::Relaxed);
+        unsafe { KillTimer(self.host, TIMER_HOVER) };
     }
 
     fn apply_config(&mut self, config: Config) {
@@ -131,6 +236,81 @@ impl App {
             debug!("saving settings failed: {e}");
         }
     }
+}
+
+/// `[f()]` if `on`, else nothing.
+fn when<T>(on: bool, f: impl FnOnce() -> T) -> Vec<T> {
+    if on {
+        vec![f()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// What the tooltip shows.
+struct Details<'a> {
+    /// (name, download, upload) of each counted adapter.
+    adapters: &'a [(String, String, String)],
+    /// (used, total, percent).
+    memory: Option<(u64, u64, u32)>,
+    cpu_load: Option<f32>,
+    /// The CPU temperature and where it comes from, when it is on.
+    cpu_temp: Option<(Option<f32>, &'static str)>,
+    gpus: &'a [gpu::Gpu],
+}
+
+/// The tooltip's text, one line per adapter, RAM, CPU and GPU.
+fn details(d: &Details) -> String {
+    let mut lines = Vec::new();
+    for (name, down, up) in d.adapters {
+        lines.push(format!("{name}: \u{2193} {down}   \u{2191} {up}"));
+    }
+    if d.adapters.is_empty() {
+        lines.push("No network adapter connected".into());
+    }
+    if let Some((used, total, percent)) = d.memory {
+        lines.push(format!(
+            "RAM: {} of {} ({percent}%)",
+            format::format_gigabytes(used),
+            format::format_gigabytes(total)
+        ));
+    }
+    let mut cpu = Vec::new();
+    if let Some(load) = d.cpu_load {
+        cpu.push(format!("{:.0}%", load));
+    }
+    match d.cpu_temp {
+        Some((Some(c), source)) => {
+            cpu.push(format!("{} ({source})", format::format_celsius(Some(c))))
+        }
+        Some((None, _)) => cpu.push("no temperature reading".into()),
+        None => {}
+    }
+    if !cpu.is_empty() {
+        lines.push(format!("CPU: {}", cpu.join(" \u{B7} ")));
+    }
+    for gpu in d.gpus {
+        let mut parts = Vec::new();
+        if let Some(load) = gpu.load {
+            parts.push(format!("{:.0}%", load));
+        }
+        if gpu.temperature.is_some() {
+            parts.push(format::format_celsius(gpu.temperature));
+        }
+        if let (Some(used), Some(percent)) = (gpu.vram_used, gpu.vram_percent()) {
+            parts.push(format!(
+                "VRAM {} of {} ({percent}%)",
+                format::format_gigabytes(used),
+                format::format_gigabytes(gpu.vram_total)
+            ));
+        }
+        if parts.is_empty() {
+            lines.push(gpu.name.clone());
+        } else {
+            lines.push(format!("{}: {}", gpu.name, parts.join(" \u{B7} ")));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Called by the Settings window on OK/Apply. Redraws right away, so the
@@ -157,6 +337,14 @@ unsafe extern "system" fn host_proc(
     match msg {
         WM_TIMER if wparam == TIMER_ID => {
             with_app(App::tick);
+            0
+        }
+        WM_TIMER if wparam == TIMER_HOVER => {
+            with_app(App::check_hover);
+            0
+        }
+        WM_REFRESH => {
+            with_app(App::hover_started);
             0
         }
         WM_APPBAR if wparam == ABN_FULLSCREENAPP as usize => {
@@ -218,6 +406,13 @@ unsafe extern "system" fn widget_proc(
     let host = HOST.load(Ordering::Relaxed);
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEMOVE => {
+            // Fresh details before the tooltip shows (it waits half a second).
+            if !HOVERED.swap(true, Ordering::Relaxed) {
+                PostMessageW(host, WM_REFRESH, 0, 0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_RBUTTONUP => {
             PostMessageW(host, WM_SHOW_MENU, 0, 0);
             0
@@ -383,7 +578,10 @@ fn main() {
             host,
             light_taskbar: sys::light_taskbar(),
             net: NetMonitor::new(config.interfaces.clone()),
+            cpu_load: sensors::CpuLoad::default(),
+            gpus: gpu::Monitor::default(),
             sampled: Instant::now(),
+            hover_since: None,
             widget: None,
             taskbar_created: RegisterWindowMessageW(taskbar_created_name.as_ptr()),
             config,
@@ -402,5 +600,52 @@ fn main() {
             DispatchMessageW(&msg);
         }
         APP.with(|cell| cell.borrow_mut().take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_lists_the_details() {
+        let adapters = [(
+            "Wi-Fi".to_string(),
+            "5.51 MB/s".to_string(),
+            "171 KB/s".to_string(),
+        )];
+        let gpus = [gpu::Gpu {
+            name: "NVIDIA GeForce RTX 3060".into(),
+            temperature: Some(61.0),
+            vram_used: Some(3 << 30),
+            vram_total: 12 << 30,
+            load: Some(30.4),
+        }];
+        let text = details(&Details {
+            adapters: &adapters,
+            memory: Some((7 << 30, 16 << 30, 44)),
+            cpu_load: Some(12.2),
+            cpu_temp: Some((Some(52.0), "PawnIO")),
+            gpus: &gpus,
+        });
+        assert_eq!(
+            text,
+            "Wi-Fi: \u{2193} 5.51 MB/s   \u{2191} 171 KB/s\n\
+             RAM: 7.0 GB of 16.0 GB (44%)\n\
+             CPU: 12% \u{B7} 52\u{B0}C (PawnIO)\n\
+             NVIDIA GeForce RTX 3060: 30% \u{B7} 61\u{B0}C \u{B7} VRAM 3.0 GB of 12.0 GB (25%)"
+        );
+        // Nothing known, CPU temperature on but no reading.
+        let text = details(&Details {
+            adapters: &[],
+            memory: None,
+            cpu_load: None,
+            cpu_temp: Some((None, "none")),
+            gpus: &[],
+        });
+        assert_eq!(
+            text,
+            "No network adapter connected\nCPU: no temperature reading"
+        );
     }
 }

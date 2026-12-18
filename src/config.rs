@@ -29,6 +29,10 @@ pub struct Config {
     pub interfaces: Vec<String>,
     /// Show the RAM usage in percent next to the speeds.
     pub show_ram: bool,
+    /// Show the CPU usage (utilization) in percent.
+    pub show_cpu_load: bool,
+    /// Show the GPU usage (utilization) in percent.
+    pub show_gpu_load: bool,
     /// Show the CPU temperature in °C next to the speeds.
     pub show_cpu_temp: bool,
     /// Show the GPU temperature in °C next to the speeds.
@@ -57,6 +61,8 @@ impl Default for Config {
             offset_x: 0,
             interfaces: Vec::new(),
             show_ram: true,
+            show_cpu_load: true,
+            show_gpu_load: false,
             show_cpu_temp: true,
             show_gpu_temp: false,
             show_vram: false,
@@ -200,6 +206,7 @@ mod tests {
             position: "left".into(),
             offset_x: -12,
             show_ram: false,
+            show_gpu_load: true,
             ..Config::default()
         };
         assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
@@ -214,6 +221,7 @@ mod tests {
         assert_eq!(config.position, "right");
         assert_eq!(config.font_family, DEFAULT_FONT);
         assert_eq!(config.hot_cpu_celsius, 90);
+        assert!(config.show_cpu_load && !config.show_gpu_load);
         let config = Config::parse("hot_cpu_celsius = 5\nhot_gpu_celsius = 500").unwrap();
         assert_eq!(config.hot_cpu_celsius, MIN_HOT);
         assert_eq!(config.hot_gpu_celsius, MAX_HOT);

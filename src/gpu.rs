@@ -1,9 +1,13 @@
 //! GPU temperature from the graphics kernel (D3DKMT), the same source Task
 //! Manager uses. No admin rights or extra drivers are needed. Usually only
 //! discrete GPUs report a temperature; integrated ones report 0.
+//!
+//! VRAM usage and utilization come from the performance counters Task
+//! Manager shows (\"GPU Adapter Memory\", \"GPU Engine\").
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// `KMTQAITYPE_ADAPTERPERFDATA`.
@@ -78,39 +82,10 @@ fn api() -> Option<&'static Api> {
     .as_ref()
 }
 
-/// The hottest GPU temperature in °C, if any GPU reports one.
-pub fn temperature() -> Option<f32> {
-    let api = api()?;
-    let mut adapters = [AdapterInfo::default(); MAX_ADAPTERS];
-    let mut list = EnumAdapters2 {
-        count: MAX_ADAPTERS as u32,
-        adapters: adapters.as_mut_ptr(),
-    };
-    if unsafe { (api.enumerate)(&mut list) } != 0 {
-        return None;
-    }
-    let mut hottest: Option<f32> = None;
-    for info in &adapters[..(list.count as usize).min(MAX_ADAPTERS)] {
-        let mut perf = PerfData::default();
-        let query = QueryAdapterInfo {
-            adapter: info.adapter,
-            kind: ADAPTER_PERF_DATA,
-            data: (&mut perf as *mut PerfData).cast(),
-            size: std::mem::size_of::<PerfData>() as u32,
-        };
-        if unsafe { (api.query)(&query) } == 0 {
-            let celsius = perf.temperature as f32 / 10.0;
-            if (1.0..150.0).contains(&celsius) {
-                hottest = Some(hottest.map_or(celsius, |h| h.max(celsius)));
-            }
-        }
-        unsafe { (api.close)(&info.adapter) };
-    }
-    hottest
-}
-
 /// `KMTQAITYPE_GETSEGMENTSIZE`.
 const SEGMENT_SIZE: u32 = 3;
+/// `KMTQAITYPE_ADAPTERREGISTRYINFO`.
+const ADAPTER_REGISTRY_INFO: u32 = 8;
 
 /// `D3DKMT_SEGMENTSIZEINFO`.
 #[repr(C)]
@@ -121,39 +96,241 @@ struct SegmentSize {
     shared_system: u64,
 }
 
-/// LUID and dedicated VRAM size of each adapter that has its own VRAM.
-fn adapters_with_vram() -> Vec<(String, u64)> {
-    let Some(api) = api() else {
-        return Vec::new();
+/// `D3DKMT_ADAPTERREGISTRYINFO`.
+#[repr(C)]
+struct RegistryInfo {
+    adapter_string: [u16; 260],
+    bios_string: [u16; 260],
+    dac_type: [u16; 260],
+    chip_type: [u16; 260],
+}
+
+/// Runs a `D3DKMTQueryAdapterInfo` query into `T`.
+fn query<T>(api: &Api, adapter: u32, kind: u32, out: &mut T) -> bool {
+    let query = QueryAdapterInfo {
+        adapter,
+        kind,
+        data: (out as *mut T).cast(),
+        size: std::mem::size_of::<T>() as u32,
     };
-    let mut adapters = [AdapterInfo::default(); MAX_ADAPTERS];
-    let mut list = EnumAdapters2 {
-        count: MAX_ADAPTERS as u32,
-        adapters: adapters.as_mut_ptr(),
+    unsafe { (api.query)(&query) == 0 }
+}
+
+/// What does not change while an adapter exists: its name and VRAM size.
+struct Fixed {
+    name: String,
+    vram_total: u64,
+}
+
+fn fixed(api: &Api, adapter: u32) -> Fixed {
+    let mut size = SegmentSize::default();
+    let vram_total = if query(api, adapter, SEGMENT_SIZE, &mut size) {
+        size.dedicated_video
+    } else {
+        0
     };
-    if unsafe { (api.enumerate)(&mut list) } != 0 {
-        return Vec::new();
+    let mut info = RegistryInfo {
+        adapter_string: [0; 260],
+        bios_string: [0; 260],
+        dac_type: [0; 260],
+        chip_type: [0; 260],
+    };
+    let name = if query(api, adapter, ADAPTER_REGISTRY_INFO, &mut info) {
+        let s = &info.adapter_string;
+        let len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..len]).trim().to_string()
+    } else {
+        String::new()
+    };
+    Fixed { name, vram_total }
+}
+
+/// One GPU's readings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gpu {
+    pub name: String,
+    pub temperature: Option<f32>,
+    /// Dedicated VRAM in use, in bytes.
+    pub vram_used: Option<u64>,
+    /// Dedicated VRAM, in bytes; 0 for GPUs without their own memory.
+    pub vram_total: u64,
+    /// Utilization in percent, like Task Manager's: the busiest engine type.
+    pub load: Option<f32>,
+}
+
+impl Gpu {
+    pub fn vram_percent(&self) -> Option<u32> {
+        let used = self.vram_used?;
+        (self.vram_total > 0).then(|| {
+            ((used as f64 / self.vram_total as f64) * 100.0)
+                .round()
+                .min(100.0) as u32
+        })
     }
-    let mut found = Vec::new();
-    for info in &adapters[..(list.count as usize).min(MAX_ADAPTERS)] {
-        let mut size = SegmentSize::default();
-        let query = QueryAdapterInfo {
-            adapter: info.adapter,
-            kind: SEGMENT_SIZE,
-            data: (&mut size as *mut SegmentSize).cast(),
-            size: std::mem::size_of::<SegmentSize>() as u32,
+}
+
+/// The hottest temperature of all GPUs.
+pub fn hottest(gpus: &[Gpu]) -> Option<f32> {
+    gpus.iter().filter_map(|g| g.temperature).reduce(f32::max)
+}
+
+/// The fullest VRAM of all GPUs, in percent.
+pub fn fullest_vram(gpus: &[Gpu]) -> Option<u32> {
+    gpus.iter().filter_map(Gpu::vram_percent).max()
+}
+
+/// The busiest of all GPUs, in percent.
+pub fn busiest(gpus: &[Gpu]) -> Option<f32> {
+    gpus.iter().filter_map(|g| g.load).reduce(f32::max)
+}
+
+/// Reads the GPUs. Lives on the UI thread; keeps the performance counters
+/// open between reads (a utilization needs two samples).
+#[derive(Default)]
+pub struct Monitor {
+    /// Name and VRAM size by LUID.
+    fixed: Vec<(String, Fixed)>,
+    vram: Option<pdh::Counter>,
+    vram_tried: Option<Instant>,
+    engines: Option<pdh::Counter>,
+    engines_tried: Option<Instant>,
+    /// When the engines were last sampled.
+    engines_read: Option<Instant>,
+}
+
+/// Right after boot the GPU driver may not be ready yet: try again later.
+const RETRY_EVERY: Duration = Duration::from_secs(30);
+/// A utilization over a longer span than this is too old to show.
+const STALE_LOAD: Duration = Duration::from_secs(5);
+
+impl Monitor {
+    /// Every GPU that has a name, with the readings asked for.
+    pub fn read(&mut self, want_vram: bool, want_load: bool) -> Vec<Gpu> {
+        let Some(api) = api() else {
+            return Vec::new();
         };
-        if unsafe { (api.query)(&query) } == 0 && size.dedicated_video > 0 {
+        let mut adapters = [AdapterInfo::default(); MAX_ADAPTERS];
+        let mut list = EnumAdapters2 {
+            count: MAX_ADAPTERS as u32,
+            adapters: adapters.as_mut_ptr(),
+        };
+        if unsafe { (api.enumerate)(&mut list) } != 0 {
+            return Vec::new();
+        }
+        let mut gpus = Vec::new();
+        for info in &adapters[..(list.count as usize).min(MAX_ADAPTERS)] {
             // Same spelling as the PDH instance names.
             let luid = format!(
                 "luid_0x{:08x}_0x{:08x}",
                 info.luid_high as u32, info.luid_low
             );
-            found.push((luid, size.dedicated_video));
+            if !self.fixed.iter().any(|(l, _)| *l == luid) {
+                self.fixed.push((luid.clone(), fixed(api, info.adapter)));
+            }
+            let mut perf = PerfData::default();
+            let temperature = query(api, info.adapter, ADAPTER_PERF_DATA, &mut perf)
+                .then(|| perf.temperature as f32 / 10.0)
+                .filter(|c| (1.0..150.0).contains(c));
+            unsafe { (api.close)(&info.adapter) };
+            let Some((_, fixed)) = self.fixed.iter().find(|(l, _)| *l == luid) else {
+                continue;
+            };
+            // The software renderer is not a GPU.
+            if fixed.name.is_empty() || fixed.name.contains("Basic Render") {
+                continue;
+            }
+            gpus.push((
+                luid,
+                Gpu {
+                    name: fixed.name.clone(),
+                    temperature,
+                    vram_total: fixed.vram_total,
+                    ..Gpu::default()
+                },
+            ));
         }
-        unsafe { (api.close)(&info.adapter) };
+
+        if want_vram && gpus.iter().any(|(_, g)| g.vram_total > 0) {
+            let readings = open_lazily(
+                &mut self.vram,
+                &mut self.vram_tried,
+                "\\GPU Adapter Memory(*)\\Dedicated Usage",
+            )
+            .map(pdh::Counter::read)
+            .unwrap_or_default();
+            for (luid, gpu) in &mut gpus {
+                gpu.vram_used = sum_for(&readings, luid).map(|used| used as u64);
+            }
+        }
+
+        if want_load {
+            let fresh = self.engines_read.is_some_and(|t| t.elapsed() <= STALE_LOAD);
+            let readings = open_lazily(
+                &mut self.engines,
+                &mut self.engines_tried,
+                "\\GPU Engine(*)\\Utilization Percentage",
+            )
+            .map(pdh::Counter::read);
+            if readings.is_some() {
+                self.engines_read = Some(Instant::now());
+            }
+            if let (Some(readings), true) = (readings, fresh) {
+                for (luid, gpu) in &mut gpus {
+                    gpu.load = engine_load(&readings, luid);
+                }
+            }
+        }
+        gpus.into_iter().map(|(_, gpu)| gpu).collect()
     }
-    found
+}
+
+/// Opens a counter the first time it is needed, retrying now and then.
+fn open_lazily<'a>(
+    counter: &'a mut Option<pdh::Counter>,
+    tried: &mut Option<Instant>,
+    path: &str,
+) -> Option<&'a pdh::Counter> {
+    if counter.is_none() && tried.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+        *tried = Some(Instant::now());
+        *counter = pdh::Counter::open(path);
+    }
+    counter.as_ref()
+}
+
+/// The sum of the instances of one adapter, e.g. `luid_0x..._phys_0`.
+fn sum_for(readings: &[(String, f64)], luid: &str) -> Option<f64> {
+    let mut values = readings
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().starts_with(luid))
+        .map(|(_, v)| *v)
+        .peekable();
+    values.peek()?;
+    Some(values.sum())
+}
+
+/// Task Manager's GPU utilization: the engines of each type (3D, Copy,
+/// VideoDecode, ...) are added up over all processes, and the busiest type
+/// counts. Instances look like `pid_1234_luid_0x..._0x..._phys_0_eng_0_engtype_3D`.
+fn engine_load(readings: &[(String, f64)], luid: &str) -> Option<f32> {
+    let mut by_type: Vec<(String, f64)> = Vec::new();
+    for (name, value) in readings {
+        let name = name.to_ascii_lowercase();
+        let Some(rest) = name.find(luid).map(|i| &name[i + luid.len()..]) else {
+            continue;
+        };
+        let kind = rest
+            .split_once("engtype_")
+            .map_or("", |(_, kind)| kind)
+            .to_string();
+        match by_type.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, sum)) => *sum += value,
+            None => by_type.push((kind, *value)),
+        }
+    }
+    by_type
+        .iter()
+        .map(|(_, sum)| sum.clamp(0.0, 100.0) as f32)
+        .reduce(f32::max)
 }
 
 mod pdh {
@@ -182,8 +359,9 @@ mod pdh {
             Some(Counter { query, counter })
         }
 
-        /// Every instance's current value, by instance name.
-        pub fn read(&self) -> Vec<(String, u64)> {
+        /// Every instance's current value, by instance name. Rates (like a
+        /// utilization) have no value at the first read.
+        pub fn read(&self) -> Vec<(String, f64)> {
             unsafe {
                 if PdhCollectQueryData(self.query) != 0 {
                     return Vec::new();
@@ -191,7 +369,7 @@ mod pdh {
                 let (mut bytes, mut count) = (0u32, 0u32);
                 PdhGetFormattedCounterArrayW(
                     self.counter,
-                    PDH_FMT_LARGE,
+                    PDH_FMT_DOUBLE,
                     &mut bytes,
                     &mut count,
                     null_mut(),
@@ -203,7 +381,7 @@ mod pdh {
                 let items = buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
                 if PdhGetFormattedCounterArrayW(
                     self.counter,
-                    PDH_FMT_LARGE,
+                    PDH_FMT_DOUBLE,
                     &mut bytes,
                     &mut count,
                     items,
@@ -218,7 +396,7 @@ mod pdh {
                         let name = item.szName;
                         let len = (0..).take_while(|&i| *name.add(i) != 0).count();
                         let name = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
-                        (name, item.FmtValue.Anonymous.largeValue.max(0) as u64)
+                        (name, item.FmtValue.Anonymous.doubleValue.max(0.0))
                     })
                     .collect()
             }
@@ -232,61 +410,78 @@ mod pdh {
     }
 }
 
-/// Dedicated VRAM in use, as a percentage, on the fullest GPU (the
-/// "Dedicated GPU memory" figure in Task Manager).
-pub fn vram_percent() -> Option<u32> {
-    use std::time::{Duration, Instant};
-    /// Right after boot the GPU driver may not be ready yet: try again later.
-    const RETRY_EVERY: Duration = Duration::from_secs(30);
-    type Ready = (pdh::Counter, Vec<(String, u64)>);
-    thread_local! {
-        static STATE: std::cell::RefCell<(Option<Ready>, Option<Instant>)> =
-            const { std::cell::RefCell::new((None, None)) };
-    }
-    STATE.with(|state| {
-        let mut state = state.try_borrow_mut().ok()?;
-        let (ready, tried) = &mut *state;
-        if ready.is_none() && tried.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
-            *tried = Some(Instant::now());
-            let adapters = adapters_with_vram();
-            if !adapters.is_empty() {
-                *ready = pdh::Counter::open("\\GPU Adapter Memory(*)\\Dedicated Usage")
-                    .map(|counter| (counter, adapters));
-            }
-        }
-        let (counter, adapters) = ready.as_ref()?;
-        let readings = counter.read();
-        adapters
-            .iter()
-            .filter_map(|(luid, total)| {
-                let used: Vec<u64> = readings
-                    .iter()
-                    .filter(|(name, _)| name.to_ascii_lowercase().starts_with(luid))
-                    .map(|(_, used)| *used)
-                    .collect();
-                let used: u64 = (!used.is_empty()).then(|| used.iter().sum())?;
-                Some(((used as f64 / *total as f64) * 100.0).round().min(100.0) as u32)
-            })
-            .max()
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reads_vram_without_failing() {
-        println!("VRAM: {:?}", super::vram_percent());
-    }
+    use super::*;
 
     #[test]
-    fn perf_data_layout_matches_the_sdk() {
-        assert_eq!(std::mem::size_of::<super::PerfData>(), 64);
-        assert_eq!(std::mem::size_of::<super::AdapterInfo>(), 20);
+    fn layouts_match_the_sdk() {
+        assert_eq!(std::mem::size_of::<PerfData>(), 64);
+        assert_eq!(std::mem::size_of::<AdapterInfo>(), 20);
+        assert_eq!(std::mem::size_of::<RegistryInfo>(), 4 * 260 * 2);
     }
 
     #[test]
     fn reads_without_failing() {
-        // Prints the reading for a manual check; None is fine on CI.
-        println!("GPU: {:?}", super::temperature());
+        // Prints the readings for a manual check; nothing is fine on CI.
+        let mut monitor = Monitor::default();
+        monitor.read(true, true);
+        std::thread::sleep(Duration::from_millis(1000));
+        let started = Instant::now();
+        let gpus = monitor.read(true, true);
+        println!("read in {:?}: {gpus:#?}", started.elapsed());
+    }
+
+    #[test]
+    fn adds_up_engines_like_task_manager() {
+        let luid = "luid_0x00000000_0x0000d3b5";
+        let readings: Vec<(String, f64)> = [
+            (
+                "pid_100_luid_0x00000000_0x0000D3B5_phys_0_eng_0_engtype_3D",
+                30.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x0000D3B5_phys_0_eng_0_engtype_3D",
+                25.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x0000D3B5_phys_0_eng_3_engtype_VideoDecode",
+                40.0,
+            ),
+            (
+                "pid_300_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D",
+                99.0,
+            ),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_string(), *v))
+        .collect();
+        assert_eq!(engine_load(&readings, luid), Some(55.0));
+        assert_eq!(engine_load(&readings, "luid_0x00000000_0x0000ffff"), None);
+        let memory = [("luid_0x00000000_0x0000d3b5_phys_0".to_string(), 1024.0)];
+        assert_eq!(sum_for(&memory, luid), Some(1024.0));
+    }
+
+    #[test]
+    fn picks_the_extremes() {
+        let gpus = [
+            Gpu {
+                temperature: Some(60.0),
+                vram_used: Some(1 << 30),
+                vram_total: 4 << 30,
+                load: Some(10.0),
+                ..Gpu::default()
+            },
+            Gpu {
+                temperature: Some(70.0),
+                vram_used: Some(1 << 30),
+                vram_total: 2 << 30,
+                ..Gpu::default()
+            },
+        ];
+        assert_eq!(hottest(&gpus), Some(70.0));
+        assert_eq!(fullest_vram(&gpus), Some(50));
+        assert_eq!(busiest(&gpus), Some(10.0));
+        assert_eq!(hottest(&[]), None);
     }
 }
