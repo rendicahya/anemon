@@ -20,7 +20,7 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -38,24 +38,13 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-pub struct Memory {
-    /// Physical memory in use, in percent.
-    pub percent: u32,
-    /// Bytes in use and installed.
-    pub used: u64,
-    pub total: u64,
-}
-
-pub fn memory() -> Option<Memory> {
+/// Physical memory in use, in percent.
+pub fn ram_percent() -> Option<u32> {
     let mut status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then(|| Memory {
-        percent: status.dwMemoryLoad,
-        used: status.ullTotalPhys.saturating_sub(status.ullAvailPhys),
-        total: status.ullTotalPhys,
-    })
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.dwMemoryLoad)
 }
 
 /// The CPU utilization over all cores since the previous read, from the
@@ -101,18 +90,15 @@ struct Shared {
     recheck_direct: AtomicBool,
     /// Latest CPU temperature in tenths of a degree Celsius.
     tenths: AtomicI32,
-    /// Where it came from: an index into `SOURCES`.
-    source: AtomicU8,
 }
 
 static SHARED: Shared = Shared {
     enabled: AtomicBool::new(false),
     recheck_direct: AtomicBool::new(false),
     tenths: AtomicI32::new(NO_READING),
-    source: AtomicU8::new(0),
 };
 
-/// Where a CPU temperature can come from, for the tooltip and the log.
+/// Where a CPU temperature can come from, for the log.
 const SOURCES: [&str; 4] = [
     "none",
     "PawnIO",
@@ -120,10 +106,6 @@ const SOURCES: [&str; 4] = [
     "hardware monitor (WMI)",
 ];
 
-/// Where the latest CPU temperature came from.
-pub fn cpu_temperature_source() -> &'static str {
-    SOURCES[(SHARED.source.load(Ordering::Relaxed) as usize).min(SOURCES.len() - 1)]
-}
 static WORKER: OnceLock<Thread> = OnceLock::new();
 
 /// Starts or pauses the background temperature readings.
@@ -211,7 +193,6 @@ impl Reader {
     }
 
     fn log_source(&mut self, source: u8) {
-        SHARED.source.store(source, Ordering::Relaxed);
         if self.logged != Some(source) {
             crate::debug!("CPU temperature source: {}", SOURCES[source as usize]);
             self.logged = Some(source);
@@ -579,9 +560,8 @@ mod tests {
 
     #[test]
     fn ram_is_a_percentage() {
-        let ram = memory().expect("GlobalMemoryStatusEx");
-        assert!((1..=100).contains(&ram.percent));
-        assert!(ram.used > 0 && ram.used <= ram.total);
+        let ram = ram_percent().expect("GlobalMemoryStatusEx");
+        assert!((1..=100).contains(&ram));
     }
 
     #[test]

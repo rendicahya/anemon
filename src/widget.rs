@@ -336,58 +336,6 @@ pub struct Widget {
     vertical: bool,
     drawn: Option<(Vec<Column>, (u8, u8, u8))>,
     shown: bool,
-    /// The tooltip with the details, and its current text (NUL-terminated).
-    tooltip: HWND,
-    tooltip_text: Vec<u16>,
-    tooltip_shown: bool,
-}
-
-/// The tooltip's one tool. It is a tracking tool, shown and placed by us:
-/// a tooltip that watches the mouse itself does not show for a window inside
-/// the taskbar (another process's window).
-unsafe fn tool_info(widget: HWND, text: *mut u16) -> windows_sys::Win32::UI::Controls::TTTOOLINFOW {
-    use windows_sys::Win32::UI::Controls::*;
-    TTTOOLINFOW {
-        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-        uFlags: TTF_TRACK | TTF_ABSOLUTE,
-        hwnd: widget,
-        uId: 1,
-        lpszText: text,
-        ..std::mem::zeroed()
-    }
-}
-
-/// Creates the tooltip with the details. It is owned by `owner` (our own
-/// top-level window), not by the taskbar.
-unsafe fn create_tooltip(
-    instance: *mut c_void,
-    widget: HWND,
-    owner: HWND,
-    text: &mut [u16],
-) -> HWND {
-    use windows_sys::Win32::UI::Controls::*;
-    let tooltip = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        TOOLTIPS_CLASSW,
-        null(),
-        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        owner,
-        null_mut(),
-        instance,
-        null(),
-    );
-    if tooltip.is_null() {
-        return tooltip;
-    }
-    let tool = tool_info(widget, text.as_mut_ptr());
-    SendMessageW(tooltip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
-    // A maximum width makes "\r\n" start a new line.
-    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 1000);
-    tooltip
 }
 
 /// Height of all columns stacked on top of each other.
@@ -456,7 +404,7 @@ fn taskbar_covered(taskbar: HWND) -> bool {
 
 impl Widget {
     /// Creates the widget window. Returns `None` if there is no taskbar yet.
-    pub fn new(instance: *mut c_void, owner: HWND) -> Option<Self> {
+    pub fn new(instance: *mut c_void) -> Option<Self> {
         let taskbar = find_taskbar();
         if taskbar.is_null() {
             return None;
@@ -523,118 +471,7 @@ impl Widget {
                 vertical: false,
                 drawn: None,
                 shown: false,
-                tooltip: create_tooltip(instance, hwnd, owner, &mut [0]),
-                tooltip_text: vec![0],
-                tooltip_shown: false,
             })
-        }
-    }
-
-    /// Sets the tooltip's text; lines are separated by "\n".
-    pub fn set_tooltip(&mut self, text: &str) {
-        let text = wide(&text.replace('\n', "\r\n"));
-        if self.tooltip.is_null() || text == self.tooltip_text {
-            return;
-        }
-        self.tooltip_text = text;
-        unsafe {
-            use windows_sys::Win32::UI::Controls::*;
-            let tool = tool_info(self.hwnd, self.tooltip_text.as_mut_ptr());
-            SendMessageW(
-                self.tooltip,
-                TTM_UPDATETIPTEXTW,
-                0,
-                &tool as *const _ as isize,
-            );
-        }
-        if self.tooltip_shown {
-            // Its size may have changed.
-            self.place_tooltip();
-        }
-    }
-
-    /// Shows or hides the tooltip.
-    pub fn show_tooltip(&mut self, show: bool) {
-        if self.tooltip.is_null() || show == self.tooltip_shown {
-            return;
-        }
-        self.tooltip_shown = show;
-        if show {
-            self.place_tooltip();
-        }
-        unsafe {
-            use windows_sys::Win32::UI::Controls::*;
-            let tool = tool_info(self.hwnd, null_mut());
-            SendMessageW(
-                self.tooltip,
-                TTM_TRACKACTIVATE,
-                show as usize,
-                &tool as *const _ as isize,
-            );
-        }
-    }
-
-    /// Puts the tooltip next to the taskbar, over the widget, inside the
-    /// monitor.
-    fn place_tooltip(&self) {
-        use windows_sys::Win32::UI::Controls::*;
-        let Some(widget) = window_rect(self.hwnd) else {
-            return;
-        };
-        unsafe {
-            let tool = tool_info(self.hwnd, null_mut());
-            let size = SendMessageW(
-                self.tooltip,
-                TTM_GETBUBBLESIZE,
-                0,
-                &tool as *const _ as isize,
-            ) as u32;
-            let (w, h) = ((size & 0xFFFF) as i32, (size >> 16) as i32);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(
-                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
-                &mut info,
-            );
-            let m = info.rcMonitor;
-            let gap = 8;
-            let (x, y) = if self.vertical {
-                // Beside a vertical taskbar, on the screen side.
-                let x = if widget.left - m.left > m.right - widget.right {
-                    widget.left - w - gap
-                } else {
-                    widget.right + gap
-                };
-                (x, widget.top)
-            } else {
-                // Above a bottom taskbar, below a top one.
-                let y = if widget.top - m.top > m.bottom - widget.bottom {
-                    widget.top - h - gap
-                } else {
-                    widget.bottom + gap
-                };
-                ((widget.left + widget.right - w) / 2, y)
-            };
-            let x = x.clamp(m.left, (m.right - w).max(m.left));
-            let y = y.clamp(m.top, (m.bottom - h).max(m.top));
-            SendMessageW(
-                self.tooltip,
-                TTM_TRACKPOSITION,
-                0,
-                (x as u16 as isize) | ((y as u16 as isize) << 16),
-            );
-        }
-    }
-
-    /// Whether the mouse is on the widget.
-    pub fn hovered(&self) -> bool {
-        let mut cursor = POINT { x: 0, y: 0 };
-        unsafe {
-            self.shown
-                && GetCursorPos(&mut cursor) != 0
-                && window_rect(self.hwnd).is_some_and(|r| {
-                    (r.left..r.right).contains(&cursor.x) && (r.top..r.bottom).contains(&cursor.y)
-                })
         }
     }
 
@@ -655,7 +492,6 @@ impl Widget {
             }
 
             if taskbar_covered(taskbar) {
-                self.show_tooltip(false);
                 if self.shown {
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.shown = false;
@@ -1011,9 +847,6 @@ impl Widget {
 impl Drop for Widget {
     fn drop(&mut self) {
         unsafe {
-            if !self.tooltip.is_null() && IsWindow(self.tooltip) != 0 {
-                DestroyWindow(self.tooltip);
-            }
             if IsWindow(self.hwnd) != 0 {
                 DestroyWindow(self.hwnd);
             }

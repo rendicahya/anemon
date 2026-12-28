@@ -8,7 +8,6 @@ Anemon shows your current **download and upload speed right on the Windows taskb
 ```
 
 - Also shows the RAM usage, VRAM usage, CPU usage, GPU usage, CPU temperature and GPU temperature (each can be turned on or off in Settings; VRAM, GPU usage and GPU temperature are off by default). A CPU's or GPU's usage and temperature share a line: `CPU 12% 52°C`.
-- Rest the mouse on the speeds for the details: the speed of each adapter, RAM in GB, the CPU usage and where its temperature comes from, and each GPU by name with its usage, temperature and VRAM in GB.
 - A temperature turns white on red when it gets too hot (CPU from 90 °C, GPU from 85 °C by default).
 - Refreshes every second by default (configurable).
 - Units switch automatically: B/s → KB/s → MB/s → GB/s (bytes, 1 KB = 1024 bytes by default).

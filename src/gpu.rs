@@ -229,7 +229,7 @@ impl Monitor {
             }
             let mut perf = PerfData::default();
             let temperature = query(api, info.adapter, ADAPTER_PERF_DATA, &mut perf)
-                .then(|| perf.temperature as f32 / 10.0)
+                .then_some(perf.temperature as f32 / 10.0)
                 .filter(|c| (1.0..150.0).contains(c));
             unsafe { (api.close)(&info.adapter) };
             let Some((_, fixed)) = self.fixed.iter().find(|(l, _)| *l == luid) else {

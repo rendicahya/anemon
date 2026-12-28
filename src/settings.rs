@@ -1052,7 +1052,7 @@ unsafe extern "system" fn dialog_proc(
 pub fn init_common_controls() {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES,
     };
     unsafe { InitCommonControlsEx(&icc) };
 }

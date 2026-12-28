@@ -436,7 +436,7 @@ impl Client {
             let updated = block.updated.load(Ordering::Acquire);
             if now.saturating_sub(updated) < STALE_AFTER_MS {
                 let tenths = block.tenths.load(Ordering::Relaxed);
-                return (tenths != NO_READING).then(|| tenths as f32 / 10.0);
+                return (tenths != NO_READING).then_some(tenths as f32 / 10.0);
             }
             // The helper is gone.
             self.view = None;
